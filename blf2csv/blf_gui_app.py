@@ -32,6 +32,15 @@ except ImportError:
     cantools = None
     HAS_CAN_LIBS = False
 
+try:
+    from ICS_VSBIO import VSBIOInterface as _vsbio
+    from ICS_VSBIO import VSBIOFlags as _vsbflags
+    HAS_VSB_LIB = True
+except ImportError:
+    _vsbio = None
+    _vsbflags = None
+    HAS_VSB_LIB = False
+
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QColor, QDragEnterEvent, QDropEvent
 from PyQt6.QtWidgets import (
@@ -632,6 +641,194 @@ def open_path_in_os(path: str):
 # =============================================================================
 # 백그라운드 작업 스레드
 # =============================================================================
+class VSBToBLFWorker(QThread):
+    progress = pyqtSignal(str, int)
+    log_msg = pyqtSignal(str)
+    finished_ok = pyqtSignal(str, int, int, float)  # out_blf, written_cnt, skipped_cnt, out_mb
+    failed = pyqtSignal(str)
+
+    def __init__(self, vsb_path: str):
+        super().__init__()
+        self.vsb_path = vsb_path
+
+    def run(self):
+        handle = None
+        buf = None
+        try:
+            if not HAS_CAN_LIBS:
+                raise RuntimeError(
+                    "python-can 패키지가 설치되어 있지 않습니다.\n"
+                    "터미널에서 'pip install python-can'을 실행해 주세요."
+                )
+            if not HAS_VSB_LIB:
+                raise RuntimeError(
+                    "ICS-VSBIO 패키지가 설치되어 있지 않습니다.\n"
+                    "터미널에서 'pip install ICS-VSBIO'를 실행해 주세요."
+                )
+
+            vsb_abs = os.path.abspath(self.vsb_path)
+            if not os.path.isfile(vsb_abs):
+                raise RuntimeError(f"VSB 파일을 찾을 수 없습니다: {vsb_abs}")
+
+            out_blf = os.path.splitext(vsb_abs)[0] + ".blf"
+            size_mb = os.path.getsize(vsb_abs) / 1024 / 1024
+            self.progress.emit("1단계: VSB 파일 열기 및 변환 준비 중...", 2)
+            self.log_msg.emit(f"\n[① VSB → BLF 변환 시작] {os.path.basename(vsb_abs)} ({size_mb:.2f} MB)")
+
+            handle = _vsbio.ReadVSBW(vsb_abs)
+            if not handle:
+                raise RuntimeError("VSB 파일을 열 수 없습니다. 파일이 손상되었거나 형식이 올바르지 않습니다.")
+
+            buf_size = 64
+            buf = _vsbio.VSBIOMalloc(buf_size)
+
+            can_protocols = {
+                _vsbflags.SPY_PROTOCOL_CAN,
+                _vsbflags.SPY_PROTOCOL_CANFD,
+                _vsbflags.SPY_PROTOCOL_J1939,
+                _vsbflags.SPY_PROTOCOL_GMLAN,
+            }
+            net_to_channel = {
+                _vsbflags.NETID_HSCAN: 0,
+                _vsbflags.NETID_MSCAN: 1,
+                _vsbflags.NETID_HSCAN2: 1,
+                _vsbflags.NETID_HSCAN3: 2,
+                _vsbflags.NETID_HSCAN4: 3,
+                _vsbflags.NETID_HSCAN5: 4,
+                _vsbflags.NETID_HSCAN6: 5,
+                _vsbflags.NETID_HSCAN7: 6,
+                _vsbflags.NETID_SWCAN: 7,
+                _vsbflags.NETID_LSFTCAN: 8,
+                _vsbflags.NETID_SWCAN2: 9,
+                _vsbflags.NETID_LSFTCAN2: 10,
+            }
+            can_net_ids = set(net_to_channel.keys())
+            epoch_offset_sec = float(_vsbflags.ICS_EPOCH_OFFSET) / 1e9  # 2007-01-01 Unix epoch (1167609600.0)
+
+            written_cnt = 0
+            skipped_cnt = 0
+            total_read = 0
+            last_pct = -1
+            channels_seen = set()
+
+            with can.BLFWriter(out_blf) as writer:
+                while True:
+                    state, size = _vsbio.ReadNextMessage(handle, buf, buf_size)
+                    if state == _vsbio.eEndOfFile:
+                        break
+                    if state == _vsbio.eBufferTooSmall:
+                        _vsbio.VSBIOFree(buf)
+                        buf_size = max(int(size), buf_size * 2)
+                        buf = _vsbio.VSBIOMalloc(buf_size)
+                        continue
+                    if state == _vsbio.eError:
+                        err_txt = _vsbio.GetErrorMessage(handle) or "VSB 메시지 읽기 오류"
+                        raise RuntimeError(f"VSB 읽기 실패: {err_txt}")
+                    if state != _vsbio.eSuccess:
+                        skipped_cnt += 1
+                        continue
+
+                    total_read += 1
+                    if total_read % 10_000 == 0:
+                        pct = max(2, min(98, int(_vsbio.GetProgress(handle))))
+                        if pct != last_pct:
+                            last_pct = pct
+                            self.progress.emit(
+                                f"1단계: VSB → BLF 변환 중... ({written_cnt:,} 프레임, {pct}%)",
+                                pct,
+                            )
+
+                    proto = int(buf.Protocol)
+                    net_id = int(buf.NetworkID)
+                    status = int(buf.StatusBitField)
+                    status2 = int(buf.StatusBitField2)
+                    status3 = int(buf.StatusBitField3)
+
+                    # 텍스트 코멘트·메타데이터 등 비-CAN 프레임 제외
+                    if (status & (_vsbflags.SPY_STATUS_TEXT_COMMENT | _vsbflags.SPY_STATUS_AUDIO_COMMENT | _vsbflags.SPY_STATUS_GPS_DATA)):
+                        skipped_cnt += 1
+                        continue
+                    if proto not in can_protocols and net_id not in can_net_ids:
+                        skipped_cnt += 1
+                        continue
+
+                    arb_id = int(buf.ArbIDOrHeader) & 0x1FFFFFFF
+                    is_ext = bool(status & _vsbflags.SPY_STATUS_XTD_FRAME) or (arb_id > 0x7FF)
+                    is_rtr = bool(status & _vsbflags.SPY_STATUS_REMOTE_FRAME)
+                    is_err = bool((status & _vsbflags.SPY_STATUS_GLOBAL_ERR) or (status2 & _vsbflags.SPY_STATUS2_ERROR_FRAME))
+                    is_rx = not bool(status & _vsbflags.SPY_STATUS_TX_MSG)
+
+                    dlc = int(buf.NumberBytesData)
+                    is_fd = (
+                        proto == _vsbflags.SPY_PROTOCOL_CANFD
+                        or bool(status & _vsbflags.SPY_STATUS_CANFD)
+                        or dlc > 8
+                    )
+                    max_len = 64 if is_fd else 8
+                    data_len = max(0, min(dlc, max_len))
+
+                    if is_rtr or data_len == 0:
+                        payload = b""
+                    elif not buf.ExtraDataPtrEnabled and data_len <= 8:
+                        raw_arr = buf.Data
+                        payload = bytes(raw_arr[i] for i in range(data_len))
+                    else:
+                        payload = bytes(_vsbio.GetByteFromData(buf, i) for i in range(data_len))
+
+                    raw_t = float(_vsbio.GetMsgTime(buf))
+                    if math.isnan(raw_t) or math.isinf(raw_t) or raw_t < 0:
+                        ts = epoch_offset_sec
+                    elif raw_t < 1e9:
+                        ts = raw_t + epoch_offset_sec
+                    else:
+                        ts = raw_t
+
+                    ch = net_to_channel.get(net_id, 0)
+                    channels_seen.add(ch)
+
+                    can_msg = can.Message(
+                        timestamp=ts,
+                        arbitration_id=arb_id,
+                        is_extended_id=is_ext,
+                        is_remote_frame=is_rtr,
+                        is_error_frame=is_err,
+                        channel=ch,
+                        dlc=data_len,
+                        data=payload,
+                        is_fd=is_fd,
+                        bitrate_switch=bool(status3 & _vsbflags.SPY_STATUS3_CANFD_BRS) if is_fd else False,
+                        error_state_indicator=bool(status3 & _vsbflags.SPY_STATUS3_CANFD_ESI) if is_fd else False,
+                        is_rx=is_rx,
+                    )
+                    writer.on_message_received(can_msg)
+                    written_cnt += 1
+
+            if written_cnt == 0:
+                raise RuntimeError("VSB 파일에서 변환할 수 있는 CAN 프레임이 발견되지 않았습니다.")
+
+            out_mb = os.path.getsize(out_blf) / 1024 / 1024
+            ch_str = ", ".join(str(c) for c in sorted(channels_seen))
+            self.log_msg.emit(f"  => BLF 저장 완료: {out_blf}")
+            self.log_msg.emit(
+                f"     (CAN 프레임 {written_cnt:,}개 변환, 비-CAN/제외 {skipped_cnt:,}개 | 채널: [{ch_str}], {out_mb:.2f} MB)"
+            )
+            self.progress.emit("① VSB → BLF 변환 완료! 아래 2단계에 BLF 파일이 자동 입력되었습니다.", 100)
+            self.finished_ok.emit(out_blf, written_cnt, skipped_cnt, out_mb)
+        except Exception as e:
+            self.failed.emit(str(e))
+        finally:
+            if handle is not None:
+                try:
+                    _vsbio.ReadClose(handle)
+                except Exception:
+                    pass
+            if buf is not None:
+                try:
+                    _vsbio.VSBIOFree(buf)
+                except Exception:
+                    pass
+
+
 class BLFToCSVWorker(QThread):
     progress = pyqtSignal(str, int)
     log_msg = pyqtSignal(str)
@@ -1293,57 +1490,6 @@ class CSVToExcelChartWorker(QThread):
 
 
 # =============================================================================
-# 드래그 앤 드롭 전용 위젯
-# =============================================================================
-class DropZoneWidget(QFrame):
-    files_dropped = pyqtSignal(list)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setAcceptDrops(True)
-        self.setObjectName("dropZone")
-        self.setMinimumHeight(54)
-
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 8, 14, 8)
-        self.label = QLabel(
-            "여기에 .blf 파일, .csv 파일 또는 DBC 폴더를 끌어다 놓으세요 (Drag & Drop)  |  또는 아래 버튼으로 선택"
-        )
-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.label.setStyleSheet("color: #1D4ED8; font-weight: bold; font-size: 10pt; border: none; background: transparent;")
-        lay.addWidget(self.label)
-        self._set_highlight(False)
-
-    def _set_highlight(self, active: bool):
-        if active:
-            self.setStyleSheet(
-                "QFrame#dropZone { background-color: #DBEAFE; border: 2px dashed #1D4ED8; border-radius: 8px; }"
-            )
-        else:
-            self.setStyleSheet(
-                "QFrame#dropZone { background-color: #EFF6FF; border: 2px dashed #93C5FD; border-radius: 8px; }"
-            )
-
-    def dragEnterEvent(self, event: QDragEnterEvent):
-        if event.mimeData().hasUrls():
-            event.acceptProposedAction()
-            self._set_highlight(True)
-        else:
-            event.ignore()
-
-    def dragLeaveEvent(self, event):
-        self._set_highlight(False)
-        super().dragLeaveEvent(event)
-
-    def dropEvent(self, event: QDropEvent):
-        self._set_highlight(False)
-        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
-        if paths:
-            self.files_dropped.emit(paths)
-            event.acceptProposedAction()
-
-
-# =============================================================================
 # 메인 PyQt6 윈도우
 # =============================================================================
 class BLFAnalyzerWindow(QMainWindow):
@@ -1550,19 +1696,33 @@ class BLFAnalyzerWindow(QMainWindow):
         b_lay.setSpacing(10)
         root_lay.addWidget(body, 1)
 
-        # 0. 드래그 앤 드롭 존
-        self.drop_zone = DropZoneWidget()
-        self.drop_zone.files_dropped.connect(self._handle_dropped_paths)
-        b_lay.addWidget(self.drop_zone)
+        # 1. ① VSB -> BLF 변환 섹션
+        step0_group = QGroupBox(" 1단계: VSB → BLF 변환 (결과 BLF는 VSB와 동일 폴더·동일 이름으로 저장) ")
+        s0_lay = QHBoxLayout(step0_group)
+        s0_lay.setSpacing(8)
+        s0_lay.addWidget(QLabel("VSB 파일:"))
+        self.ed_vsb = QLineEdit()
+        self.ed_vsb.setPlaceholderText("변환할 .vsb 파일을 선택하세요...")
+        s0_lay.addWidget(self.ed_vsb, 1)
+        self.btn_browse_vsb = QPushButton("VSB 찾기")
+        self.btn_browse_vsb.clicked.connect(self._browse_vsb)
+        s0_lay.addWidget(self.btn_browse_vsb)
+        self.btn_run_blf = QPushButton("① VSB → BLF 변환 실행")
+        self.btn_run_blf.setObjectName("primaryBlue")
+        self.btn_run_blf.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_run_blf.setMinimumWidth(210)
+        self.btn_run_blf.clicked.connect(self._run_step0_blf)
+        s0_lay.addWidget(self.btn_run_blf)
+        b_lay.addWidget(step0_group)
 
-        # 1. ① BLF -> CSV 변환 섹션
-        step1_group = QGroupBox(" 1단계: BLF → CSV 변환 (결과 CSV는 BLF와 동일 폴더·동일 이름으로 저장) ")
+        # 2. ② BLF -> CSV 변환 섹션
+        step1_group = QGroupBox(" 2단계: BLF → CSV 변환 (결과 CSV는 BLF와 동일 폴더·동일 이름으로 저장) ")
         s1_grid = QGridLayout(step1_group)
         s1_grid.setSpacing(8)
 
         s1_grid.addWidget(QLabel("BLF 파일:"), 0, 0)
         self.ed_blf = QLineEdit()
-        self.ed_blf.setPlaceholderText("변환할 .blf 파일을 선택하거나 위 영역에 끌어다 놓으세요...")
+        self.ed_blf.setPlaceholderText("① VSB 변환 후 자동 입력되거나 변환할 .blf 파일을 선택하세요...")
         s1_grid.addWidget(self.ed_blf, 0, 1)
         self.btn_browse_blf = QPushButton("BLF 찾기")
         self.btn_browse_blf.clicked.connect(self._browse_blf)
@@ -1594,7 +1754,7 @@ class BLFAnalyzerWindow(QMainWindow):
         opt1_lay.addWidget(self.rb_raw)
         opt1_lay.addStretch()
 
-        self.btn_run_csv = QPushButton("① BLF → CSV 변환 실행")
+        self.btn_run_csv = QPushButton("② BLF → CSV 변환 실행")
         self.btn_run_csv.setObjectName("primaryBlue")
         self.btn_run_csv.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_csv.setMinimumWidth(210)
@@ -1604,20 +1764,20 @@ class BLFAnalyzerWindow(QMainWindow):
         s1_grid.addLayout(opt1_lay, 2, 0, 1, 3)
         b_lay.addWidget(step1_group)
 
-        # 2. 메인 스플리터 (좌: ② CSV 차량 데이터 선택 / 우: 그래프·요약·로그 뷰어)
+        # 3. 메인 스플리터 (좌: ③ CSV 차량 데이터 선택 / 우: 그래프·요약·로그 뷰어)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(6)
         b_lay.addWidget(splitter, 1)
 
         # --- 좌측: CSV 데이터 선택 & 엑셀/그래프 실행 패널 ---
-        left_group = QGroupBox(" 2단계: CSV 차량 데이터 선택 → 동일 이름 엑셀(.xlsx) 생성 & 그래프 ")
+        left_group = QGroupBox(" 3단계: CSV 차량 데이터 선택 → 동일 이름 엑셀(.xlsx) 생성 & 그래프 ")
         l_lay = QVBoxLayout(left_group)
         l_lay.setSpacing(8)
 
         csv_row = QHBoxLayout()
         csv_row.addWidget(QLabel("CSV:"))
         self.ed_csv = QLineEdit()
-        self.ed_csv.setPlaceholderText("① 변환 후 자동 연결되거나 기존 CSV를 불러오세요")
+        self.ed_csv.setPlaceholderText("② BLF 변환 후 자동 연결되거나 기존 CSV를 불러오세요")
         csv_row.addWidget(self.ed_csv, 1)
         self.btn_browse_csv = QPushButton("CSV 열기")
         self.btn_browse_csv.clicked.connect(self._browse_csv)
@@ -1707,7 +1867,7 @@ class BLFAnalyzerWindow(QMainWindow):
 
         # 실행 버튼
         act2_row = QHBoxLayout()
-        self.btn_run_excel = QPushButton("② 엑셀 생성 + 그래프 그리기")
+        self.btn_run_excel = QPushButton("③ 엑셀 생성 + 그래프 그리기")
         self.btn_run_excel.setObjectName("primaryGreen")
         self.btn_run_excel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_excel.clicked.connect(self._run_step2_excel_and_chart)
@@ -1941,13 +2101,14 @@ class BLFAnalyzerWindow(QMainWindow):
         self.pbar.setFixedWidth(240)
         prog_row.addWidget(self.pbar)
 
-        self.lbl_status = QLabel("준비 완료 — BLF 또는 CSV 파일을 선택하거나 끌어다 놓아 주세요.")
+        self.lbl_status = QLabel("준비 완료 — VSB, BLF 또는 CSV 파일을 선택해 주세요.")
         self.lbl_status.setStyleSheet("color: #1E3A5F; font-weight: 600;")
         prog_row.addWidget(self.lbl_status, 1)
         b_lay.addLayout(prog_row)
 
         # 작업 중 잠금 대상 위젯
         self._lockable_widgets = [
+            self.ed_vsb, self.btn_browse_vsb, self.btn_run_blf,
             self.ed_blf, self.btn_browse_blf,
             self.ed_dbc, self.btn_browse_dbc,
             self.rb_100ms, self.rb_500ms, self.rb_1s, self.rb_raw,
@@ -1964,16 +2125,13 @@ class BLFAnalyzerWindow(QMainWindow):
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
-            self.drop_zone._set_highlight(True)
         else:
             event.ignore()
 
     def dragLeaveEvent(self, event):
-        self.drop_zone._set_highlight(False)
         super().dragLeaveEvent(event)
 
     def dropEvent(self, event: QDropEvent):
-        self.drop_zone._set_highlight(False)
         paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
         if paths:
             self._handle_dropped_paths(paths)
@@ -2048,6 +2206,11 @@ class BLFAnalyzerWindow(QMainWindow):
             self._handle_dropped_paths([os.path.abspath(sys.argv[1])])
             return
 
+        vsbs = sorted(glob.glob(os.path.join(self.script_dir, "*.vsb")))
+        if vsbs:
+            self._set_vsb(os.path.abspath(vsbs[0]))
+            return
+
         blfs = sorted(glob.glob(os.path.join(self.script_dir, "*.blf")))
         if blfs:
             self._set_blf(os.path.abspath(blfs[0]))
@@ -2064,15 +2227,20 @@ class BLFAnalyzerWindow(QMainWindow):
         handled = False
         for p in paths:
             ap = os.path.abspath(p)
-            if os.path.isfile(ap) and ap.lower().endswith(".blf"):
+            if os.path.isfile(ap) and ap.lower().endswith(".vsb"):
+                self._set_vsb(ap)
+                self.log(f"[드래그 입력] VSB: {ap}")
+                self.set_status("VSB 파일이 입력되었습니다. [① VSB → BLF 변환 실행] 버튼을 눌러주세요.", 0)
+                handled = True
+            elif os.path.isfile(ap) and ap.lower().endswith(".blf"):
                 self._set_blf(ap)
                 self.log(f"[드래그 입력] BLF: {ap}")
-                self.set_status("BLF 파일이 입력되었습니다. [① BLF → CSV 변환 실행] 버튼을 눌러주세요.", 0)
+                self.set_status("BLF 파일이 입력되었습니다. [② BLF → CSV 변환 실행] 버튼을 눌러주세요.", 0)
                 handled = True
             elif os.path.isfile(ap) and ap.lower().endswith(".csv"):
                 self._set_csv(ap, load_cols=True)
                 self.log(f"[드래그 입력] CSV: {ap}")
-                self.set_status("CSV 파일이 로드되었습니다. 원하는 차량 데이터를 선택하고 [② 엑셀 생성 + 그래프 그리기]를 눌러주세요.", 0)
+                self.set_status("CSV 파일이 로드되었습니다. 원하는 차량 데이터를 선택하고 [③ 엑셀 생성 + 그래프 그리기]를 눌러주세요.", 0)
                 handled = True
             elif os.path.isdir(ap):
                 self.ed_dbc.setText(ap)
@@ -2084,14 +2252,36 @@ class BLFAnalyzerWindow(QMainWindow):
                 handled = True
 
         if not handled:
-            QMessageBox.warning(self, "파일 형식 확인", ".blf 파일, .csv 파일 또는 DBC 폴더를 끌어다 놓아 주세요.")
+            QMessageBox.warning(self, "파일 형식 확인", ".vsb 파일, .blf 파일, .csv 파일 또는 DBC 폴더를 선택해 주세요.")
+
+    def _set_vsb(self, vsb_path: str):
+        self.ed_vsb.setText(vsb_path)
+        vsb_dir = os.path.dirname(vsb_path)
+        stem = os.path.splitext(os.path.basename(vsb_path))[0]
+        blf_path = os.path.join(vsb_dir, f"{stem}.blf")
+        if os.path.isfile(blf_path):
+            self._set_blf(blf_path)
+        else:
+            self.ed_blf.clear()
+            self.ed_csv.clear()
+            self.xlsx_path = ""
+            self.btn_open_xlsx.setEnabled(False)
+            for cand in [
+                os.path.join(vsb_dir, "DBC"),
+                os.path.join(os.path.dirname(vsb_dir), "DBC"),
+                vsb_dir,
+                os.path.join(self.script_dir, "DBC"),
+                self.script_dir,
+            ]:
+                if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
+                    self.ed_dbc.setText(os.path.abspath(cand))
+                    break
 
     def _set_blf(self, blf_path: str):
         self.ed_blf.setText(blf_path)
         blf_dir = os.path.dirname(blf_path)
         stem = os.path.splitext(os.path.basename(blf_path))[0]
         csv_path = os.path.join(blf_dir, f"{stem}.csv")
-        self.ed_csv.setText(csv_path)
         self.xlsx_path = os.path.join(blf_dir, f"{stem}.xlsx")
         self.btn_open_xlsx.setEnabled(os.path.isfile(self.xlsx_path))
 
@@ -2107,9 +2297,11 @@ class BLFAnalyzerWindow(QMainWindow):
                 self.ed_dbc.setText(os.path.abspath(cand))
                 break
 
-        # 동일 이름의 CSV가 이미 존재하면 컬럼 자동 로드
+        # 동일 이름의 CSV가 이미 존재하면 아래 박스에 채우고 컬럼 자동 로드
         if os.path.isfile(csv_path):
-            self._load_csv_columns(csv_path)
+            self._set_csv(csv_path, load_cols=True)
+        else:
+            self.ed_csv.clear()
 
     def _set_csv(self, csv_path: str, load_cols: bool = True):
         self.ed_csv.setText(csv_path)
@@ -2118,12 +2310,22 @@ class BLFAnalyzerWindow(QMainWindow):
         if load_cols and os.path.isfile(csv_path):
             self._load_csv_columns(csv_path)
 
+    def _browse_vsb(self):
+        start_dir = os.path.dirname(self.ed_vsb.text()) if self.ed_vsb.text() else self.script_dir
+        p, _ = QFileDialog.getOpenFileName(self, "VSB 파일 선택", start_dir, "Vehicle Spy VSB 파일 (*.vsb);;모든 파일 (*.*)")
+        if p:
+            ap = os.path.abspath(p)
+            self._set_vsb(ap)
+            self.log(f"[파일 선택] VSB: {ap}")
+            self.set_status("VSB 파일이 선택되었습니다. [① VSB → BLF 변환 실행] 버튼을 눌러주세요.", 0)
+
     def _browse_blf(self):
-        p, _ = QFileDialog.getOpenFileName(self, "BLF 파일 선택", self.script_dir, "CAN BLF 파일 (*.blf);;모든 파일 (*.*)")
+        start_dir = os.path.dirname(self.ed_blf.text()) if self.ed_blf.text() else self.script_dir
+        p, _ = QFileDialog.getOpenFileName(self, "BLF 파일 선택", start_dir, "CAN BLF 파일 (*.blf);;모든 파일 (*.*)")
         if p:
             self._set_blf(os.path.abspath(p))
             self.log(f"[파일 선택] BLF: {os.path.abspath(p)}")
-            self.set_status("BLF 파일이 선택되었습니다. [① BLF → CSV 변환 실행] 버튼을 눌러주세요.", 0)
+            self.set_status("BLF 파일이 선택되었습니다. [② BLF → CSV 변환 실행] 버튼을 눌러주세요.", 0)
 
     def _browse_dbc_dir(self):
         d = QFileDialog.getExistingDirectory(self, "DBC 파일이 들어있는 폴더 선택", self.ed_dbc.text() or self.script_dir)
@@ -2145,7 +2347,13 @@ class BLFAnalyzerWindow(QMainWindow):
             self.log(f"[파일 선택] CSV: {ap}")
 
     def _open_output_folder(self):
-        target = self.xlsx_path or self.ed_csv.text().strip() or self.ed_blf.text().strip() or self.script_dir
+        target = (
+            self.xlsx_path
+            or self.ed_csv.text().strip()
+            or self.ed_blf.text().strip()
+            or self.ed_vsb.text().strip()
+            or self.script_dir
+        )
         folder = target if os.path.isdir(target) else os.path.dirname(target)
         if folder and os.path.isdir(folder):
             open_path_in_os(folder)
@@ -2381,7 +2589,30 @@ class BLFAnalyzerWindow(QMainWindow):
         self.cb_dual_1.blockSignals(False)
         self.cb_dual_2.blockSignals(False)
 
-    # ---------- ① BLF -> CSV 실행 ----------
+    # ---------- ① VSB -> BLF 실행 ----------
+    def _run_step0_blf(self):
+        if self._worker and self._worker.isRunning():
+            return
+        vsb_path = self.ed_vsb.text().strip()
+        if not vsb_path or not os.path.isfile(vsb_path):
+            QMessageBox.warning(self, "파일 확인", "변환할 .vsb 파일을 먼저 선택해 주세요.")
+            return
+
+        self.tabs.setCurrentIndex(2)  # 실행 로그 탭 표시
+        self.set_busy(True)
+        self._worker = VSBToBLFWorker(vsb_path)
+        self._worker.progress.connect(self.set_status)
+        self._worker.log_msg.connect(self.log)
+        self._worker.finished_ok.connect(self._on_step0_done)
+        self._worker.failed.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_step0_done(self, out_blf: str, _written: int, _skipped: int, _out_mb: float):
+        self.set_busy(False)
+        self._set_blf(out_blf)
+        self.show_toast("BLF 파일로 변환 완료", 3000)
+
+    # ---------- ② BLF -> CSV 실행 ----------
     def _run_step1_csv(self):
         if self._worker and self._worker.isRunning():
             return

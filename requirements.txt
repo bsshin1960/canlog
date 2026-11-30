@@ -8,3 +8,4 @@ keyring>=24
 PyQt6>=6.6
 python-can>=4.3
 cantools>=39.0
+ICS-VSBIO>=1.5
