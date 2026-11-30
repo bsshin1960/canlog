@@ -3,10 +3,27 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 APP_NAME = "VehicleDB"
 KEYRING_SERVICE = "VehicleDB-PostgreSQL"
+
+
+def _default_root() -> str:
+    """실행 위치 인접 폴더에서 VehicleDB 데이터 폴더를 찾고, 없으면 기본 경로를 돌려준다."""
+    bases = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        bases.extend([exe_dir.parent, exe_dir.parent.parent, exe_dir.parent.parent.parent])
+    here = Path(__file__).resolve().parent.parent
+    bases.extend([here.parent, Path.cwd(), Path.cwd().parent])
+    for b in bases:
+        cand = b / "VehicleDB"
+        if cand.is_dir():
+            return str(cand)
+    return r"F:\Cowork\Database\VehicleDB"
+
 
 DEFAULTS = {
     "host": "localhost",
@@ -14,7 +31,7 @@ DEFAULTS = {
     "dbname": "vehicle",
     "user": "postgres",
     "remember_password": False,
-    "root": r"G:\Cowork\Database\특수차량",
+    "root": _default_root(),
 }
 
 

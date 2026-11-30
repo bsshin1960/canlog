@@ -63,7 +63,7 @@ class MainWindow(QMainWindow):
 
         self.act_update = act("업데이트", self.do_update, "폴더를 다시 스캔해 새 자료를 DB에 반영하고 숫자를 업데이트한다", "Ctrl+U", "sync", theme.GREEN)
         self.act_connect = act("DB 연결", self.do_connect, "PostgreSQL 서버에 연결", None, "db")
-        self.act_open = act("폴더 열기", self.do_open_folder, "루트 폴더(예: 특수차량)를 고른다", "Ctrl+O", "folder")
+        self.act_open = act("폴더 열기", self.do_open_folder, "루트 폴더(예: VehicleDB)를 고른다", "Ctrl+O", "folder")
         self.act_refresh = act("새로고침", self.refresh, "폴더와 DB를 다시 읽는다 (F5)", "F5", "refresh")
         self.act_sync = act("DB 동기화", self.do_sync, "폴더의 새 id를 DB에 추가하고 경로를 맞춘다", None, "sync", theme.BLUE)
         self.act_issues = act("점검 결과", self.show_issues, "경고·오류 목록", None, "alert", theme.ORANGE)
@@ -541,7 +541,7 @@ class MainWindow(QMainWindow):
 
     def do_open_folder(self) -> None:
         start = self.settings.get("root") or str(Path.home())
-        path = QFileDialog.getExistingDirectory(self, "루트 폴더 선택 (예: 특수차량)", start)
+        path = QFileDialog.getExistingDirectory(self, "루트 폴더 선택 (예: VehicleDB)", start)
         if not path:
             return
         self.settings["root"] = os.path.normpath(path)
