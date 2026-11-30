@@ -1,0 +1,2978 @@
+#!/usr/bin/env python3
+"""
+차량 평가 BLF → CSV · 선택 항목 엑셀(.xlsx) · 그래프 분석기 (PyQt6 v4.0)
+- BLF 파일 불러오기 / 드래그 앤 드롭 -> DBC 자동 매칭 -> 동일 폴더·동일 이름 .csv 저장
+- CSV 파일에서 원하는 차량 데이터(시그널)를 검색·선택 -> 클릭 한 번으로 동일 이름 .xlsx 생성 + 엑셀 차트 & 앱 내 그래프 표시
+"""
+
+import os
+import re
+import sys
+import json
+import math
+import glob
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.chart import LineChart, Reference
+from openpyxl.chart.axis import ChartLines
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.drawing.line import LineProperties
+from openpyxl.utils import get_column_letter
+
+try:
+    import can
+    import cantools
+    HAS_CAN_LIBS = True
+except ImportError:
+    can = None
+    cantools = None
+    HAS_CAN_LIBS = False
+
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QFont, QColor, QDragEnterEvent, QDropEvent
+from PyQt6.QtWidgets import (
+    QApplication,
+    QMainWindow,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QGridLayout,
+    QGroupBox,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QRadioButton,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QListWidget,
+    QListWidgetItem,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QHeaderView,
+    QPlainTextEdit,
+    QProgressBar,
+    QSplitter,
+    QScrollArea,
+    QSpinBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QInputDialog,
+    QMessageBox,
+    QFrame,
+    QSizePolicy,
+)
+
+import matplotlib
+matplotlib.use("QtAgg")
+matplotlib.rcParams["font.family"] = ["Malgun Gothic", "NanumGothic", "DejaVu Sans"]
+matplotlib.rcParams["axes.unicode_minus"] = False
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from matplotlib.figure import Figure
+
+
+# 알려진 차량 CAN 시그널 메타데이터: (간략 한글명, 엑셀 숫자서식, 소수점 자릿수, 기본 색상 Hex)
+KNOWN_SIGNALS = {
+    # 핵심 주행·엔진
+    "EngSpeed": ("엔진(RPM)", "0.0", 1, "1D4ED8"),
+    "WheelBasedVehicleSpeed": ("차량속도(KPH)", "0.00", 2, "059669"),
+    "EngFuelRate": ("연료소모율(L/h)", "0.00", 2, "DC2626"),
+    "Vf_CANin_MotSpeed": ("모터속도(RPM)", "0.0", 1, "D97706"),
+    "AccelPedalPos1": ("가속페달(%)", "0.0", 1, "7C3AED"),
+    "AccelPedalPos2": ("가속페달2(%)", "0.0", 1, "7C3AED"),
+    "AccelPedal1LowIdleSwitch": ("가속페달공회전스위치", "0", 0, "64748B"),
+    "AccelPedalKickdownSwitch": ("킥다운스위치", "0", 0, "64748B"),
+    "ActualEngPercentTorque": ("엔진토크(%)", "0.0", 1, "0891B2"),
+    "DriversDemandEngPercentTorque": ("운전자요구토크(%)", "0.0", 1, "0284C7"),
+    "EngDemandPercentTorque": ("엔진요구토크(%)", "0.0", 1, "0369A1"),
+    "NominalFrictionPercentTorque": ("엔진마찰토크(%)", "0.0", 1, "64748B"),
+    "EngPercentLoadAtCurrentSpeed": ("엔진부하율(%)", "0.0", 1, "2563EB"),
+    "EngTorqueMode": ("엔진토크모드", "0", 0, "475569"),
+    "EngStarterMode": ("시동모터상태", "0", 0, "475569"),
+    "EngSpeedAtIdlePoint1": ("공회전기준RPM", "0.0", 1, "1D4ED8"),
+    "EngReferenceTorque": ("엔진기준토크(Nm)", "0.0", 1, "0891B2"),
+    # 연비·연료
+    "EngInstantaneousFuelEconomy": ("순간연비(km/L)", "0.00", 2, "16A34A"),
+    "EngInstFuelEcon": ("순간연비(km/L)", "0.00", 2, "16A34A"),
+    "EngAverageFuelEconomy": ("평균연비(km/L)", "0.00", 2, "15803D"),
+    "EngAvgFuelEconomy": ("평균연비(km/L)", "0.00", 2, "15803D"),
+    "EngTotalFuelUsed": ("누적연료사용량(L)", "0.00", 2, "B91C1C"),
+    "EngTripFuel": ("트립연료사용량(L)", "0.00", 2, "DC2626"),
+    "FuelLevel1": ("연료잔량(%)", "0.0", 1, "CA8A04"),
+    "FuelLevel": ("연료잔량(%)", "0.0", 1, "CA8A04"),
+    "EngFuelTemp1": ("연료온도(°C)", "0.0", 1, "EA580C"),
+    "EngFuelDeliveryPress": ("연료공급압력(kPa)", "0.0", 1, "0891B2"),
+    "EngFuelRail1Press": ("연료레일압력(MPa)", "0.00", 2, "0891B2"),
+    # 엔진 온도·압력·흡배기
+    "EngCoolantTemp": ("냉각수온도(°C)", "0.0", 1, "EA580C"),
+    "EngCoolantPress": ("냉각수압력(kPa)", "0.0", 1, "0284C7"),
+    "EngCoolantLevel": ("냉각수레벨(%)", "0.0", 1, "0284C7"),
+    "EngOilTemp1": ("엔진오일온도(°C)", "0.0", 1, "C2410C"),
+    "EngOilPress": ("엔진오일압력(kPa)", "0.0", 1, "D97706"),
+    "EngOilLevel": ("엔진오일레벨(%)", "0.0", 1, "D97706"),
+    "EngIntakeManifold1Press": ("흡기매니폴드압력(kPa)", "0.0", 1, "0891B2"),
+    "EngIntakeManifold1Temp": ("흡기매니폴드온도(°C)", "0.0", 1, "EA580C"),
+    "EngBoostPress": ("부스트압력(kPa)", "0.0", 1, "0891B2"),
+    "EngAirIntakePress": ("공기흡입압력(kPa)", "0.0", 1, "0284C7"),
+    "EngAirIntakeTemp": ("공기흡입온도(°C)", "0.0", 1, "F97316"),
+    "EngExhaustGasTemp": ("배기가스온도(°C)", "0.0", 1, "DC2626"),
+    "EngExhaustTemp": ("배기가스온도(°C)", "0.0", 1, "DC2626"),
+    "EngIntercoolerTemp": ("인터쿨러온도(°C)", "0.0", 1, "EA580C"),
+    "EngThrottlePos": ("스로틀개도(%)", "0.0", 1, "7C3AED"),
+    "EngThrottleValve1Pos": ("스로틀개도(%)", "0.0", 1, "7C3AED"),
+    "EngEGR1ValvePos": ("EGR밸브개도(%)", "0.0", 1, "6D28D9"),
+    "EngEGRMassFlowRate": ("EGR유량(kg/h)", "0.00", 2, "6D28D9"),
+    "EngTurbocharger1Speed": ("터보회전수(RPM)", "0.0", 1, "2563EB"),
+    "BarometricPress": ("대기압(kPa)", "0.0", 1, "475569"),
+    "AmbientAirTemp": ("외기온도(°C)", "0.0", 1, "0D9488"),
+    "EngTotalHoursOfOperation": ("엔진누적가동시간(h)", "0.00", 2, "475569"),
+    "HighResolutionTotalVehicleDistance": ("누적주행거리(km)", "0.00", 2, "059669"),
+    "TotalVehicleDistance": ("누적주행거리(km)", "0.00", 2, "059669"),
+    "TripDistance": ("트립주행거리(km)", "0.00", 2, "10B981"),
+    # 변속기·구동계
+    "TransSelectedGear": ("선택기어단", "0", 0, "4F46E5"),
+    "SelectedGear": ("선택기어단", "0", 0, "4F46E5"),
+    "TransCurrentGear": ("현재기어단", "0", 0, "4338CA"),
+    "CurrentGear": ("현재기어단", "0", 0, "4338CA"),
+    "TransOutputShaftSpeed": ("변속기출력축속도(RPM)", "0.0", 1, "1D4ED8"),
+    "TransInputShaftSpeed": ("변속기입력축속도(RPM)", "0.0", 1, "2563EB"),
+    "TransActualGearRatio": ("실제기어비", "0.00", 2, "4F46E5"),
+    "TransOilTemp": ("변속기오일온도(°C)", "0.0", 1, "EA580C"),
+    "TransOilTemp1": ("변속기오일온도(°C)", "0.0", 1, "EA580C"),
+    "TransTorqueConverterLockupEngaged": ("토크컨버터락업", "0", 0, "64748B"),
+    "TransShiftInProcess": ("변속진행상태", "0", 0, "64748B"),
+    "ClutchSwitch": ("클러치스위치", "0", 0, "64748B"),
+    # 제동·조향·주행제어
+    "BrakeSwitch": ("브레이크스위치", "0", 0, "DC2626"),
+    "BrakePedalPos": ("브레이크페달(%)", "0.0", 1, "DC2626"),
+    "ParkingBrakeSwitch": ("주차브레이크스위치", "0", 0, "B91C1C"),
+    "CruiseCtrlActive": ("크루즈작동상태", "0", 0, "059669"),
+    "CruiseCtrlSetSpeed": ("크루즈설정속도(KPH)", "0.0", 1, "059669"),
+    "FrontAxleSpeed": ("전축차속(KPH)", "0.00", 2, "059669"),
+    "ABSActive": ("ABS작동상태", "0", 0, "DC2626"),
+    "EBSBrakeSwitch": ("EBS브레이크스위치", "0", 0, "DC2626"),
+    "SteeringWheelAngle": ("조향각(deg)", "0.0", 1, "0891B2"),
+    "SteerWheelAngle": ("조향각(deg)", "0.0", 1, "0891B2"),
+    "YawRate": ("요레이트(deg/s)", "0.00", 2, "7C3AED"),
+    "LateralAccel": ("횡가속도(m/s²)", "0.00", 2, "7C3AED"),
+    "LongitudinalAccel": ("종가속도(m/s²)", "0.00", 2, "0891B2"),
+    "ActualRetarderPercentTorque": ("리타더토크(%)", "0.0", 1, "D97706"),
+    "RetarderTorqueMode": ("리타더모드", "0", 0, "64748B"),
+    # 모터·인버터·배터리·하이브리드/EV
+    "Vf_CANin_MotTrq": ("모터토크(Nm)", "0.0", 1, "D97706"),
+    "Vf_CANin_MotTorque": ("모터토크(Nm)", "0.0", 1, "D97706"),
+    "MotTorque": ("모터토크(Nm)", "0.0", 1, "D97706"),
+    "MotorTorque": ("모터토크(Nm)", "0.0", 1, "D97706"),
+    "MotSpeed": ("모터속도(RPM)", "0.0", 1, "D97706"),
+    "MotorSpeed": ("모터속도(RPM)", "0.0", 1, "D97706"),
+    "Vf_CANout_MotTrqCmd": ("모터토크지령(Nm)", "0.0", 1, "B45309"),
+    "MotTrqCmd": ("모터토크지령(Nm)", "0.0", 1, "B45309"),
+    "Vf_CANin_MotTemp": ("모터온도(°C)", "0.0", 1, "EA580C"),
+    "MotTemp": ("모터온도(°C)", "0.0", 1, "EA580C"),
+    "MotorTemp": ("모터온도(°C)", "0.0", 1, "EA580C"),
+    "Vf_CANin_InvTemp": ("인버터온도(°C)", "0.0", 1, "DC2626"),
+    "InvTemp": ("인버터온도(°C)", "0.0", 1, "DC2626"),
+    "InverterTemp": ("인버터온도(°C)", "0.0", 1, "DC2626"),
+    "Vf_CANin_DCVolt": ("DC링크전압(V)", "0.0", 1, "2563EB"),
+    "DCBusVolt": ("DC링크전압(V)", "0.0", 1, "2563EB"),
+    "Vf_CANin_DCCurr": ("DC링크전류(A)", "0.0", 1, "7C3AED"),
+    "DCBusCurr": ("DC링크전류(A)", "0.0", 1, "7C3AED"),
+    "BatteryPotential": ("배터리전압(V)", "0.00", 2, "0284C7"),
+    "BatteryPotentialPowerInput1": ("배터리전압(V)", "0.00", 2, "0284C7"),
+    "KeyswitchBatteryPotential": ("키스위치전압(V)", "0.00", 2, "0284C7"),
+    "SOC": ("배터리SOC(%)", "0.0", 1, "059669"),
+    "BattSOC": ("배터리SOC(%)", "0.0", 1, "059669"),
+    "BMS_SOC": ("배터리SOC(%)", "0.0", 1, "059669"),
+    "HvBattSOC": ("고전압배터리SOC(%)", "0.0", 1, "059669"),
+    "SOH": ("배터리SOH(%)", "0.0", 1, "0D9488"),
+    "BattSOH": ("배터리SOH(%)", "0.0", 1, "0D9488"),
+    "BMS_SOH": ("배터리SOH(%)", "0.0", 1, "0D9488"),
+    "PackVolt": ("배터리팩전압(V)", "0.0", 1, "2563EB"),
+    "BattVolt": ("배터리전압(V)", "0.0", 1, "2563EB"),
+    "BMS_PackVolt": ("배터리팩전압(V)", "0.0", 1, "2563EB"),
+    "PackCurr": ("배터리팩전류(A)", "0.0", 1, "DC2626"),
+    "BattCurr": ("배터리전류(A)", "0.0", 1, "DC2626"),
+    "BMS_PackCurr": ("배터리팩전류(A)", "0.0", 1, "DC2626"),
+    "BattTemp": ("배터리온도(°C)", "0.0", 1, "EA580C"),
+    "BatteryTemp": ("배터리온도(°C)", "0.0", 1, "EA580C"),
+    "CellTempMax": ("셀최고온도(°C)", "0.0", 1, "DC2626"),
+    "CellTempMin": ("셀최저온도(°C)", "0.0", 1, "0284C7"),
+    "CellVoltMax": ("셀최고전압(V)", "0.000", 3, "2563EB"),
+    "CellVoltMin": ("셀최저전압(V)", "0.000", 3, "0891B2"),
+    # 후처리 (SCR/DPF/DEF/NOx)
+    "Aftertreatment1DieselExhaustFluidTankLevel": ("요소수레벨(%)", "0.0", 1, "0284C7"),
+    "DEFTankLevel": ("요소수레벨(%)", "0.0", 1, "0284C7"),
+    "Aftertreatment1DieselExhaustFluidTankTemp": ("요소수온도(°C)", "0.0", 1, "0891B2"),
+    "Aftertreatment1DPFSootLoadPercent": ("DPF매연부하(%)", "0.0", 1, "475569"),
+    "DPFSootLoad": ("DPF매연부하(%)", "0.0", 1, "475569"),
+    "Aftertreatment1OutletNOx": ("후처리출구NOx(ppm)", "0.0", 1, "7C3AED"),
+    "Aftertreatment1IntakeNOx": ("후처리입구NOx(ppm)", "0.0", 1, "6D28D9"),
+}
+
+_KNOWN_SIGNALS_LOWER = {k.lower(): v for k, v in KNOWN_SIGNALS.items()}
+
+# 차량/CAN 영문 약어 -> 간략 한글 자동 번역 사전
+_TOKEN_KO_MAP = {
+    # 주요 장치/부품
+    "eng": "엔진", "engine": "엔진",
+    "mot": "모터", "motor": "모터",
+    "inv": "인버터", "inverter": "인버터",
+    "batt": "배터리", "bat": "배터리", "battery": "배터리",
+    "cell": "셀", "pack": "팩", "mod": "모듈", "module": "모듈",
+    "veh": "차량", "vehicle": "차량",
+    "whl": "휠", "wheel": "휠", "wheelbased": "휠기반",
+    "axle": "차축",
+    "trans": "변속기", "transmission": "변속기", "tcu": "변속기",
+    "gear": "기어", "clutch": "클러치", "shaft": "축", "converter": "컨버터",
+    "brk": "브레이크", "brake": "브레이크",
+    "accel": "가속", "acc": "가속", "decel": "감속",
+    "pedal": "페달", "pdl": "페달",
+    "steer": "조향", "steering": "조향", "str": "조향",
+    "fuel": "연료", "oil": "오일", "coolant": "냉각수", "cool": "냉각", "water": "냉각수",
+    "air": "공기", "intake": "흡기", "intk": "흡기", "exh": "배기", "exhaust": "배기",
+    "gas": "가스", "manifold": "매니폴드", "mnfld": "매니폴드",
+    "turbo": "터보", "turbocharger": "터보", "boost": "부스트",
+    "intercooler": "인터쿨러", "ic": "인터쿨러",
+    "throttle": "스로틀", "throt": "스로틀",
+    "valve": "밸브", "vlv": "밸브", "pump": "펌프", "pmp": "펌프", "fan": "팬",
+    "retarder": "리타더", "ret": "리타더",
+    "cruise": "크루즈", "ctrl": "제어", "control": "제어",
+    "idle": "공회전", "start": "시동", "starter": "시동모터",
+    "park": "주차", "parking": "주차", "kickdown": "킥다운",
+    "door": "도어", "lamp": "램프", "light": "라이트", "key": "키", "keyswitch": "키스위치",
+    "heater": "히터", "htr": "히터", "hvac": "공조", "airco": "에어컨", "comp": "컴프레서",
+    "pto": "PTO", "dpf": "DPF", "scr": "SCR", "egr": "EGR", "def": "요소수", "urea": "요소수",
+    "aftertreatment": "후처리", "diesel": "디젤", "fluid": "액",
+    "nox": "NOx", "soot": "매연", "ash": "재", "cat": "촉매", "catalyst": "촉매",
+    "tank": "탱크", "rail": "레일", "inj": "인젝터", "injector": "인젝터", "ign": "점화",
+    "alt": "발전기", "gen": "발전기", "generator": "발전기",
+    "mcu": "MCU", "bms": "BMS", "vcu": "VCU", "ecu": "ECU", "ebs": "EBS", "abs": "ABS",
+    "tcs": "TCS", "esc": "ESC", "vdc": "차체제어", "hcu": "HCU", "obc": "OBC", "ldc": "LDC",
+    "hv": "고전압", "lv": "저전압", "dc": "DC", "igbt": "IGBT",
+    "stator": "고정자", "rotor": "회전자", "phase": "상", "bus": "버스", "link": "링크",
+    "relay": "릴레이", "rly": "릴레이", "contactor": "컨택터", "precharge": "프리차지",
+    "isol": "절연", "insulation": "절연", "leak": "누설",
+    "chg": "충전", "charge": "충전", "charger": "충전기",
+    "dischg": "방전", "discharge": "방전", "regen": "회생제동",
+    "driver": "운전자", "drivers": "운전자", "drv": "주행", "drive": "구동",
+    "front": "전", "frt": "전", "rear": "후", "rr": "후",
+    "left": "좌", "lt": "좌", "right": "우", "rt": "우",
+    "inlet": "입구", "outlet": "출구", "in": "입구", "out": "출구",
+    "amb": "외기", "ambient": "외기", "baro": "대기", "barometric": "대기",
+    "cab": "실내", "cabin": "실내", "hyd": "유압", "pneum": "공압",
+    "susp": "서스펜션", "tire": "타이어", "body": "차체", "chassis": "섀시",
+    # 물리량·상태·수식어
+    "speed": "속도", "spd": "속도", "vel": "속도", "rpm": "RPM",
+    "torque": "토크", "trq": "토크", "power": "출력", "pwr": "출력",
+    "temp": "온도", "tmp": "온도", "temperature": "온도",
+    "press": "압력", "prs": "압력", "pressure": "압력",
+    "volt": "전압", "voltage": "전압", "vlt": "전압", "potential": "전압",
+    "curr": "전류", "amp": "전류",
+    "flow": "유량", "mass": "질량", "rate": "율", "level": "레벨", "lvl": "레벨",
+    "pos": "위치", "position": "위치", "angle": "각도", "ang": "각도",
+    "dist": "거리", "distance": "거리", "odo": "주행거리", "odometer": "주행거리",
+    "time": "시간", "timer": "타이머", "hours": "시간", "hrs": "시간", "operation": "가동",
+    "count": "카운트", "cnt": "카운트", "counter": "카운터",
+    "ratio": "비", "percent": "비율", "pct": "비율",
+    "eff": "효율", "efficiency": "효율", "econ": "연비", "economy": "연비",
+    "used": "사용량", "usage": "사용량", "cons": "소모량", "delivery": "공급",
+    "load": "부하", "weight": "중량", "slope": "경사", "grade": "경사",
+    "demand": "요구", "dmd": "요구", "req": "요구", "request": "요구",
+    "cmd": "지령", "command": "지령", "ref": "기준", "reference": "기준",
+    "target": "목표", "tgt": "목표", "des": "목표", "desired": "목표", "set": "설정",
+    "act": "실제", "actual": "실제", "fb": "피드백", "meas": "측정", "est": "추정",
+    "max": "최대", "high": "고", "hi": "고", "upper": "상한",
+    "min": "최소", "low": "저", "lo": "저", "lower": "하한",
+    "avg": "평균", "average": "평균", "mean": "평균",
+    "diff": "차", "delta": "차", "lim": "제한", "limit": "제한",
+    "cap": "용량", "capacity": "용량", "soc": "SOC", "soh": "SOH",
+    "mode": "모드", "state": "상태", "stat": "상태", "sts": "상태", "status": "상태",
+    "switch": "스위치", "sw": "스위치", "flag": "플래그", "flg": "플래그",
+    "enable": "허용", "en": "허용", "active": "작동", "actv": "작동",
+    "ready": "준비", "rdy": "준비", "engaged": "체결", "process": "진행",
+    "fault": "고장", "flt": "고장", "err": "오류", "error": "오류",
+    "warn": "경고", "warning": "경고", "alarm": "경보",
+    "over": "과", "under": "저", "short": "단락", "open": "개방", "ok": "정상",
+    "lock": "잠금", "lockup": "락업", "shift": "변속",
+    "selected": "선택", "sel": "선택",
+    "total": "누적", "tot": "누적", "trip": "트립",
+    "inst": "순간", "instantaneous": "순간", "resolution": "고해상도",
+    "friction": "마찰", "nominal": "공칭", "raw": "원시", "filt": "필터",
+    "duty": "듀티", "freq": "주파수", "res": "저항", "energy": "에너지",
+    "yaw": "요", "pitch": "피치", "roll": "롤",
+    "lat": "횡", "lateral": "횡", "long": "종", "longitudinal": "종",
+    "slip": "슬립", "force": "힘", "stroke": "스트로크", "humid": "습도",
+    "input": "입력", "output": "출력",
+}
+
+_UNIT_NORMALIZE_MAP = {
+    "rpm": "RPM",
+    "r/min": "RPM",
+    "1/min": "RPM",
+    "km/h": "KPH",
+    "kph": "KPH",
+    "l/h": "L/h",
+    "l/hr": "L/h",
+    "degc": "°C",
+    "deg c": "°C",
+    "c": "°C",
+    "℃": "°C",
+    "°c": "°C",
+    "kpa": "kPa",
+    "mpa": "MPa",
+    "bar": "bar",
+    "nm": "Nm",
+    "n.m": "Nm",
+    "n*m": "Nm",
+    "v": "V",
+    "volt": "V",
+    "volts": "V",
+    "a": "A",
+    "amp": "A",
+    "amps": "A",
+    "kw": "kW",
+    "w": "W",
+    "%": "%",
+    "pct": "%",
+    "deg": "deg",
+    "deg/s": "deg/s",
+    "ppm": "ppm",
+    "km": "km",
+    "m/s2": "m/s²",
+    "m/s^2": "m/s²",
+    "s": "s",
+    "sec": "s",
+    "h": "h",
+    "hr": "h",
+    "l": "L",
+    "kg/h": "kg/h",
+}
+
+_SKIP_PREFIXES = (
+    "Vf_CANin_", "Vf_CANout_", "Vb_CANin_", "Vb_CANout_", "Vu_CANin_", "Vu_CANout_",
+    "Vs_CANin_", "Vs_CANout_", "CANin_", "CANout_", "CAN_", "Sig_", "Msg_", "Rx_", "Tx_",
+)
+
+DEFAULT_CORE_SIGNALS = [
+    "EngSpeed",
+    "WheelBasedVehicleSpeed",
+    "EngFuelRate",
+]
+
+CHART_PALETTE = [
+    "1D4ED8",
+    "059669",
+    "DC2626",
+    "D97706",
+    "7C3AED",
+    "0891B2",
+    "DB2777",
+    "4F46E5",
+    "65A30D",
+    "EA580C",
+]
+
+
+def normalize_unit(unit: str | None) -> str:
+    """DBC 단위 문자열을 보기 좋은 표준 표기로 정리합니다."""
+    if not unit:
+        return ""
+    u = unit.strip()
+    if not u or u in ("-", "none", "None", "N/A", "na"):
+        return ""
+    return _UNIT_NORMALIZE_MAP.get(u.lower(), u)
+
+
+def auto_korean_signal_name(raw_name: str, dbc_unit: str = "") -> str:
+    """알려진 사전 또는 차량 CAN 약어 규칙을 이용해 간략한 한글 표시명을 생성합니다."""
+    if raw_name in KNOWN_SIGNALS:
+        return KNOWN_SIGNALS[raw_name][0]
+    low_full = raw_name.lower()
+    if low_full in _KNOWN_SIGNALS_LOWER:
+        return _KNOWN_SIGNALS_LOWER[low_full][0]
+
+    cleaned = raw_name.strip()
+    for pref in _SKIP_PREFIXES:
+        if cleaned.lower().startswith(pref.lower()) and len(cleaned) > len(pref):
+            cleaned = cleaned[len(pref):]
+            break
+
+    # 접두사 제거 후에도 알려진 시그널에 매칭되면 즉시 사용
+    if cleaned in KNOWN_SIGNALS:
+        return KNOWN_SIGNALS[cleaned][0]
+    if cleaned.lower() in _KNOWN_SIGNALS_LOWER:
+        return _KNOWN_SIGNALS_LOWER[cleaned.lower()][0]
+
+    # CamelCase / 언더스코어 / 숫자 분리
+    raw_tokens = re.findall(r"[A-Z]+(?=[A-Z][a-z]|\d|[^A-Za-z]|$)|[A-Z]?[a-z]+|\d+", cleaned)
+    if not raw_tokens:
+        return raw_name
+
+    low_tokens = [t.lower() for t in raw_tokens]
+    # 불필요한 전치사/접속사 제거
+    ignore_words = {"at", "of", "the", "to", "from", "by", "for", "and", "or", "is", "based"}
+    has_gear_or_state = any(t in ("gear", "state", "mode", "speed", "pos", "status") for t in low_tokens)
+
+    ko_parts: list[str] = []
+    translated_any = False
+    for tok, low in zip(raw_tokens, low_tokens):
+        if low in ignore_words:
+            continue
+        if low == "current":
+            ko = "현재" if has_gear_or_state else "전류"
+            translated_any = True
+        elif low == "ac":
+            ko = "에어컨" if any(t in ("temp", "comp", "press", "sw", "switch", "clutch", "fan") for t in low_tokens) else "AC"
+            translated_any = True
+        elif low in _TOKEN_KO_MAP:
+            ko = _TOKEN_KO_MAP[low]
+            translated_any = True
+        elif tok.isdigit():
+            ko = tok
+        else:
+            ko = tok
+
+        if not ko_parts or ko_parts[-1] != ko:
+            ko_parts.append(ko)
+
+    if not translated_any:
+        base_name = raw_name
+    else:
+        base_name = "".join(ko_parts)
+        # 자주 붙는 조합 다듬기
+        base_name = base_name.replace("연료율", "연료소모율")
+        base_name = base_name.replace("휠기반차량속도", "차량속도")
+        base_name = base_name.replace("엔진속도", "엔진RPM")
+        base_name = base_name.replace("비율토크", "토크(%)")
+
+    # 단위 정리 및 부착
+    unit = normalize_unit(dbc_unit)
+    if not unit and translated_any:
+        if base_name.endswith("온도"):
+            unit = "°C"
+        elif base_name.endswith("전압"):
+            unit = "V"
+        elif base_name.endswith("전류"):
+            unit = "A"
+        elif base_name.endswith("압력"):
+            unit = "kPa"
+        elif base_name.endswith("연료소모율"):
+            unit = "L/h"
+        elif base_name.endswith(("SOC", "SOH", "비율", "부하율", "개도")):
+            unit = "%"
+        elif base_name.endswith("각도"):
+            unit = "deg"
+
+    if unit and f"({unit})" not in base_name and not base_name.endswith(unit):
+        return f"{base_name}({unit})"
+    return base_name
+
+
+def read_csv_flexible(csv_path: str, **kwargs) -> pd.DataFrame:
+    """UTF-8, CP949, EUC-KR, CP1252, Latin-1 순으로 CSV 인코딩을 자동 감지해 읽습니다."""
+    last_err: Exception | None = None
+    for enc in ("utf-8-sig", "cp949", "euc-kr", "cp1252", "latin1"):
+        try:
+            return pd.read_csv(csv_path, encoding=enc, **kwargs)
+        except UnicodeDecodeError as exc:
+            last_err = exc
+            continue
+    if last_err is not None:
+        raise last_err
+    return pd.read_csv(csv_path, **kwargs)
+
+
+def _normalize_signal_key(col: str) -> str:
+    """CANoe 접두사(::), 단위([...]/(...)), 중복접미사(.1)를 제거한 비교용 소문자 키."""
+    s = str(col).strip()
+    if "::" in s:
+        s = s.rsplit("::", 1)[-1]
+    s = re.sub(r"\.\d+$", "", s)
+    s = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", s)
+    return re.sub(r"[^a-z0-9가-힣]", "", s.lower())
+
+
+def find_signal_col(columns: list[str], role: str) -> str | None:
+    """역할(fuel/speed/rpm/motor/soc)에 맞는 대표 시그널 컬럼을 유연하게 탐색합니다."""
+    norm_pairs = [(c, _normalize_signal_key(c)) for c in columns]
+
+    if role == "fuel":
+        exact = ("engfuelrate", "fuelrate", "연료소모율")
+        for key in exact:
+            for c, n in norm_pairs:
+                if n == key:
+                    return c
+        for c, n in norm_pairs:
+            if ("fuelrate" in n or "연료소모율" in n) and not any(x in n for x in ("temp", "level", "press")):
+                return c
+        return None
+
+    if role == "speed":
+        exact = ("wheelbasedvehiclespeed", "vehiclespeed", "vehspeed", "frontaxlespeed", "차량속도")
+        for key in exact:
+            for c, n in norm_pairs:
+                if n == key:
+                    return c
+        for c, n in norm_pairs:
+            if ("vehiclespeed" in n or "차량속도" in n) and not any(x in n for x in ("limit", "set", "cmd", "target")):
+                return c
+        return None
+
+    if role == "rpm":
+        exact = ("engspeed", "vfvehengspeed", "cremsengspdrpm", "enginespeed", "engrpm", "엔진rpm", "엔진속도")
+        for key in exact:
+            for c, n in norm_pairs:
+                if n == key:
+                    return c
+        for c, n in norm_pairs:
+            if "engspeed" in n and not any(x in n for x in ("limit", "range", "override", "idle", "req", "cmd", "target")):
+                return c
+        return None
+
+    if role == "motor":
+        exact = (
+            "vfcaninmotspeed", "motspeed", "motorspeed", "diagmotorrpm",
+            "mcu2mtspeedrt", "vfmcumtspeedrt", "vfrxppmcumtspeedrt", "모터속도",
+        )
+        for key in exact:
+            for c, n in norm_pairs:
+                if n == key:
+                    return c
+        for c, n in norm_pairs:
+            if ("motspeed" in n or "motorrpm" in n or "모터속도" in n) and not any(
+                x in n for x in ("limit", "cmd", "target", "err", "ctrl", "req", "up", "down")
+            ):
+                return c
+        return None
+
+    if role == "soc":
+        exact = ("diagsoc", "vfcaninhvbatsocpct", "soc", "battsoc", "bmssoc", "hvbatsoc", "crbmssocpc", "배터리soc")
+        for key in exact:
+            for c, n in norm_pairs:
+                if n == key:
+                    return c
+        return None
+
+    return None
+
+
+def detect_time_column(columns: list[str]) -> str | None:
+    """CSV 컬럼 목록에서 시간(Time) 컬럼을 자동 감지합니다."""
+    if not columns:
+        return None
+    if "Time_s" in columns:
+        return "Time_s"
+    for col in columns:
+        low = col.strip().lower()
+        if low in ("time", "time_s", "timestamp", "t", "sec", "seconds", "시간", "시간(s)"):
+            return col
+    for col in columns:
+        low = col.strip().lower()
+        if "time" in low or "시간" in low:
+            return col
+    return columns[0]
+
+
+def get_signal_meta(
+    raw_name: str,
+    color_idx: int,
+    display_name: str | None = None,
+    dbc_unit: str = "",
+) -> tuple[str, str, int, str]:
+    """시그널의 (한글 표시명, 엑셀 서식, 반올림 자릿수, 16진수 색상)을 반환합니다."""
+    if raw_name in KNOWN_SIGNALS:
+        known_disp, num_fmt, rnd, color = KNOWN_SIGNALS[raw_name]
+        return (display_name or known_disp, num_fmt, rnd, color)
+    if raw_name.lower() in _KNOWN_SIGNALS_LOWER:
+        known_disp, num_fmt, rnd, color = _KNOWN_SIGNALS_LOWER[raw_name.lower()]
+        return (display_name or known_disp, num_fmt, rnd, color)
+    color = CHART_PALETTE[color_idx % len(CHART_PALETTE)]
+    disp = display_name or auto_korean_signal_name(raw_name, dbc_unit)
+    return (disp, "0.00", 2, color)
+
+
+def compute_tick_skip(row_count: int) -> int:
+    """데이터 행 수에 맞춰 엑셀 차트 X축 눈금 간격을 보기 좋게 계산합니다."""
+    if row_count <= 15:
+        return 1
+    raw_step = max(1, row_count // 12)
+    nice_steps = [1, 2, 5, 10, 15, 20, 30, 60, 120, 180, 300, 600, 900, 1200, 1800, 3600]
+    for step in nice_steps:
+        if raw_step <= step:
+            return step
+    return ((raw_step + 599) // 600) * 600
+
+
+def make_dashed_gridlines() -> ChartLines:
+    """엑셀 차트용 연한 회색 점선 눈금선 객체를 생성합니다."""
+    return ChartLines(
+        spPr=GraphicalProperties(
+            ln=LineProperties(solidFill="D1D5DB", prstDash="dash", w=6350)
+        )
+    )
+
+
+def open_path_in_os(path: str):
+    """OS 기본 프로그램으로 파일 또는 폴더를 엽니다."""
+    if sys.platform.startswith("win"):
+        os.startfile(path)
+    elif sys.platform == "darwin":
+        import subprocess
+        subprocess.Popen(["open", path])
+    else:
+        import subprocess
+        subprocess.Popen(["xdg-open", path])
+
+
+# =============================================================================
+# 백그라운드 작업 스레드
+# =============================================================================
+class BLFToCSVWorker(QThread):
+    progress = pyqtSignal(str, int)
+    log_msg = pyqtSignal(str)
+    finished_ok = pyqtSignal(str, int, int, float, int)  # out_csv, rows, cols, mb, err_cnt
+    failed = pyqtSignal(str)
+
+    def __init__(self, blf_path: str, dbc_paths: list[str], resample_mode: str):
+        super().__init__()
+        self.blf_path = blf_path
+        self.dbc_paths = dbc_paths
+        self.resample_mode = resample_mode
+
+    def run(self):
+        try:
+            if not HAS_CAN_LIBS:
+                raise RuntimeError(
+                    "python-can 또는 cantools 패키지가 설치되어 있지 않습니다.\n"
+                    "터미널에서 'pip install python-can cantools'를 실행해 주세요."
+                )
+
+            self.progress.emit("1단계: BLF 프레임 스캔 및 ID 분석 중...", 5)
+            size_mb = os.path.getsize(self.blf_path) / 1024 / 1024
+            self.log_msg.emit(f"\n[① BLF → CSV 변환 시작] {os.path.basename(self.blf_path)} ({size_mb:.2f} MB)")
+
+            all_ids = Counter()
+            channels = set()
+            total_frames = 0
+            t_min, t_max = None, None
+
+            with can.BLFReader(self.blf_path) as reader:
+                for msg in reader:
+                    if msg.is_error_frame or msg.is_remote_frame:
+                        continue
+                    total_frames += 1
+                    all_ids[(msg.arbitration_id, bool(msg.is_extended_id))] += 1
+                    if msg.channel is not None:
+                        channels.add(msg.channel)
+                    if t_min is None or msg.timestamp < t_min:
+                        t_min = msg.timestamp
+                    if t_max is None or msg.timestamp > t_max:
+                        t_max = msg.timestamp
+
+            if total_frames == 0:
+                raise RuntimeError("BLF 파일에 유효한 CAN 데이터 프레임이 없습니다.")
+
+            dur = (t_max - t_min) if (t_min is not None and t_max is not None) else 0.0
+            ch_str = ", ".join(str(c) for c in sorted(channels)) if channels else "-"
+            self.log_msg.emit(
+                f"  - 총 프레임: {total_frames:,}개 | 채널: [{ch_str}] | 고유 ID: {len(all_ids):,}개 | "
+                f"측정 시간: {dur:.1f}초 ({dur / 60:.1f}분)"
+            )
+            self.progress.emit("1단계: DBC 파일 매칭 분석 중...", 22)
+
+            dbc_stats = []
+            for dpath in self.dbc_paths:
+                try:
+                    db = cantools.database.load_file(dpath, strict=False)
+                except Exception as e:
+                    self.log_msg.emit(f"  [경고] DBC 로드 실패({os.path.basename(dpath)}): {e}")
+                    continue
+                msgs = [m for m in db.messages if m.name != "VECTOR__INDEPENDENT_SIG_MSG"]
+                m_keys = {
+                    (m.frame_id, bool(m.is_extended_frame))
+                    for m in msgs
+                    if (m.frame_id, bool(m.is_extended_frame)) in all_ids
+                }
+                m_frames = sum(all_ids[k] for k in m_keys)
+                dbc_stats.append(
+                    {
+                        "name": os.path.basename(dpath),
+                        "db": db,
+                        "total": len(msgs),
+                        "keys": m_keys,
+                        "frames": m_frames,
+                        "mtime": os.path.getmtime(dpath),
+                    }
+                )
+
+            # 매칭 메시지 수 -> 매칭 프레임 수 -> 최신 수정시간 순으로 우선순위 정렬
+            dbc_stats.sort(key=lambda x: (len(x["keys"]), x["frames"], x["mtime"]), reverse=True)
+
+            selected = []
+            used_keys = set()
+            for item in dbc_stats:
+                if not item["keys"]:
+                    self.log_msg.emit(f"  [제외-미매칭]  {item['name']} (0/{item['total']})")
+                    continue
+                new_keys = item["keys"] - used_keys
+                overlap_cnt = len(item["keys"]) - len(new_keys)
+                if not new_keys:
+                    self.log_msg.emit(f"  [제외-ID중복]  {item['name']} ({len(item['keys'])}/{item['total']} 모두 중복)")
+                    continue
+                selected.append({**item, "active_keys": new_keys})
+                used_keys.update(new_keys)
+                active_frames = sum(all_ids[k] for k in new_keys)
+                if overlap_cnt > 0:
+                    self.log_msg.emit(
+                        f"  [부분 적용]    {item['name']} (신규 {len(new_keys)}개 / 중복 {overlap_cnt}개 제외, {active_frames:,} 프레임)"
+                    )
+                else:
+                    self.log_msg.emit(
+                        f"  [적용 확정]    {item['name']} ({len(new_keys)}/{item['total']} 메시지, {active_frames:,} 프레임)"
+                    )
+
+            if not selected:
+                raise RuntimeError("BLF 프레임 ID와 매칭되는 DBC 메시지가 없습니다.")
+
+            msg_lookup = {}
+            all_cols = []
+            seen_schema = set()
+            for item in selected:
+                for m in item["db"].messages:
+                    if m.name == "VECTOR__INDEPENDENT_SIG_MSG":
+                        continue
+                    k = (m.frame_id, bool(m.is_extended_frame))
+                    if k in item["active_keys"]:
+                        msg_lookup[k] = m
+                        for s in m.signals:
+                            if s.name not in seen_schema:
+                                seen_schema.add(s.name)
+                                all_cols.append(s.name)
+
+            resample_sec = None if self.resample_mode == "raw" else float(self.resample_mode)
+            out_csv = os.path.splitext(self.blf_path)[0] + ".csv"
+
+            rows = []
+            t0 = t_min
+            cur_bucket = None
+            cur_state = {}
+            seen_data_cols = set()
+            decoded_cnt = 0
+            err_cnt = 0
+            scanned = 0
+            progress_step = max(10_000, total_frames // 50)
+
+            self.progress.emit("1단계: CAN 메시지 디코딩 중...", 28)
+            with can.BLFReader(self.blf_path) as reader:
+                for msg in reader:
+                    if msg.is_error_frame or msg.is_remote_frame:
+                        continue
+                    scanned += 1
+                    if scanned % progress_step == 0:
+                        pct = 28 + int((scanned / total_frames) * 60)
+                        self.progress.emit(
+                            f"1단계: 디코딩 진행 중... ({scanned:,}/{total_frames:,}, {scanned / total_frames * 100:.0f}%)",
+                            pct,
+                        )
+                    if t0 is None:
+                        t0 = msg.timestamp
+                    m_obj = msg_lookup.get((msg.arbitration_id, bool(msg.is_extended_id)))
+                    if m_obj is None:
+                        continue
+                    try:
+                        dec = m_obj.decode(msg.data, decode_choices=False, allow_truncated=True)
+                    except Exception:
+                        err_cnt += 1
+                        continue
+
+                    decoded_cnt += 1
+                    seen_data_cols.update(dec.keys())
+                    rel_t = max(0.0, msg.timestamp - t0)
+
+                    if resample_sec is None:
+                        rows.append({"Time_s": round(rel_t, 6), **dec})
+                    else:
+                        b = int(math.floor(rel_t / resample_sec))
+                        if cur_bucket is None:
+                            cur_bucket = b
+                        elif b > cur_bucket:
+                            rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
+                            cur_bucket = b
+                        cur_state.update(dec)
+
+            if resample_sec is not None and cur_bucket is not None and cur_state:
+                rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
+
+            if not rows:
+                raise RuntimeError("디코딩된 데이터가 없습니다. DBC와 BLF 파일의 호환성을 확인해 주세요.")
+
+            self.progress.emit("1단계: CSV 파일 저장 중...", 92)
+            active_cols = ["Time_s"] + [c for c in all_cols if c in seen_data_cols]
+            df = pd.DataFrame(rows, columns=active_cols)
+            df.to_csv(out_csv, index=False, encoding="utf-8-sig")
+
+            out_mb = os.path.getsize(out_csv) / 1024 / 1024
+            self.log_msg.emit(f"  => CSV 저장 완료: {out_csv}")
+            self.log_msg.emit(
+                f"     ({len(df):,}행 × {len(df.columns)}열, {out_mb:.2f} MB | 디코딩 {decoded_cnt:,}건, 오류 {err_cnt}건)"
+            )
+            self.progress.emit("① CSV 변환 완료! 아래에서 차량 데이터를 선택해 엑셀·그래프를 생성하세요.", 100)
+            self.finished_ok.emit(out_csv, len(df), len(df.columns), out_mb, err_cnt)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class CSVToExcelChartWorker(QThread):
+    progress = pyqtSignal(str, int)
+    log_msg = pyqtSignal(str)
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        csv_path: str,
+        time_col: str,
+        selected_cols: list[str],
+        agg_mode: str,
+        dual_axis_pair: tuple[str, str] | None,
+        include_summary: bool,
+        display_name_map: dict[str, str] | None = None,
+        dbc_units: dict[str, str] | None = None,
+    ):
+        super().__init__()
+        self.csv_path = csv_path
+        self.time_col = time_col
+        self.selected_cols = selected_cols
+        self.agg_mode = agg_mode
+        self.dual_axis_pair = dual_axis_pair
+        self.include_summary = include_summary
+        self.display_name_map = display_name_map or {}
+        self.dbc_units = dbc_units or {}
+
+    def run(self):
+        try:
+            self.progress.emit("2단계: CSV에서 선택된 차량 데이터 읽는 중...", 15)
+            self.log_msg.emit(
+                f"\n[② 엑셀 생성 + 그래프 그리기 시작] {os.path.basename(self.csv_path)} "
+                f"(선택 항목 {len(self.selected_cols)}개, 집계: {'1초 평균' if self.agg_mode == '1s' else '원본 유지'})"
+            )
+
+            all_header_cols = list(read_csv_flexible(self.csv_path, nrows=0).columns)
+            selected_signal_cols = [c for c in self.selected_cols if c != self.time_col]
+
+            # 통계·연료비 계산용 핵심 시그널은 선택 항목에 없더라도 CSV 전체에서 자동 탐색해 보조 로드
+            auto_fuel_raw = find_signal_col(selected_signal_cols, "fuel") or find_signal_col(all_header_cols, "fuel")
+            auto_spd_raw = find_signal_col(selected_signal_cols, "speed") or find_signal_col(all_header_cols, "speed")
+            auto_rpm_raw = find_signal_col(selected_signal_cols, "rpm") or find_signal_col(all_header_cols, "rpm")
+            auto_mot_raw = find_signal_col(selected_signal_cols, "motor") or find_signal_col(all_header_cols, "motor")
+            auto_soc_raw = find_signal_col(selected_signal_cols, "soc") or find_signal_col(all_header_cols, "soc")
+
+            aux_cols = [
+                c for c in (auto_fuel_raw, auto_spd_raw, auto_rpm_raw, auto_mot_raw, auto_soc_raw)
+                if c and c != self.time_col and c not in selected_signal_cols
+            ]
+            # 중복 제거(순서 유지)
+            aux_cols = list(dict.fromkeys(aux_cols))
+
+            use_cols = [self.time_col] + selected_signal_cols + aux_cols
+            df = read_csv_flexible(self.csv_path, usecols=use_cols)
+            for col in use_cols:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df = df.dropna(subset=[self.time_col])
+
+            if df.empty:
+                raise RuntimeError("CSV에 유효한 수치 데이터가 없습니다.")
+
+            self.progress.emit("2단계: 데이터 집계 및 정리 중...", 35)
+            signal_raw_cols = selected_signal_cols
+            all_metric_cols = signal_raw_cols + aux_cols
+
+            if self.agg_mode == "1s":
+                df["_sec"] = np.floor(df[self.time_col]).astype(int)
+                grouped_all = df.groupby("_sec", as_index=False)[all_metric_cols].mean()
+                summary = grouped_all[["_sec"] + signal_raw_cols].copy()
+                metric_df = grouped_all.rename(columns={"_sec": "_time_val"})
+                time_fmt = "#,##0"
+            else:
+                summary = df[[self.time_col] + signal_raw_cols].copy().reset_index(drop=True)
+                metric_df = df[[self.time_col] + all_metric_cols].copy().reset_index(drop=True)
+                metric_df = metric_df.rename(columns={self.time_col: "_time_val"})
+                time_fmt = "0.00"
+
+            # 한글 표시명 및 서식 매핑 (엑셀·그래프에는 한글 이름만 사용, 중복 시 번호로 구분)
+            col_meta = []  # (raw_name, display_name, num_fmt, rnd, hex_color)
+            used_display = {"시간(s)"}
+            raw_to_display = {}
+            for idx, raw_name in enumerate(signal_raw_cols):
+                custom_disp = self.display_name_map.get(raw_name)
+                dbc_unit = self.dbc_units.get(raw_name, "")
+                disp, num_fmt, rnd, color = get_signal_meta(raw_name, idx, custom_disp, dbc_unit)
+                base_disp = disp
+                dup_i = 2
+                while disp in used_display:
+                    disp = f"{base_disp} {dup_i}"
+                    dup_i += 1
+                used_display.add(disp)
+                col_meta.append((raw_name, disp, num_fmt, rnd, color))
+                raw_to_display[raw_name] = disp
+
+            time_label = "시간(s)"
+            summary.columns = [time_label] + [m[1] for m in col_meta]
+            for _, disp, _, rnd, _ in col_meta:
+                if rnd is not None:
+                    summary[disp] = summary[disp].round(rnd)
+
+            out_xlsx = os.path.splitext(self.csv_path)[0] + ".xlsx"
+
+            self.progress.emit("2단계: 엑셀 워크시트 작성 중...", 52)
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "요약"
+            ws.views.sheetView[0].showGridLines = False
+
+            navy_fill = PatternFill("solid", fgColor="1C2541")
+            hl_fill = PatternFill("solid", fgColor="EFF6FF")
+            white_font = Font(name="Malgun Gothic", size=10, bold=True, color="FFFFFF")
+            title_font = Font(name="Malgun Gothic", size=12, bold=True, color="FFFFFF")
+            blue_b = Font(name="Malgun Gothic", size=10, bold=True, color="1D4ED8")
+            bold_f = Font(name="Malgun Gothic", size=10, bold=True, color="1F2937")
+            data_font = Font(name="Malgun Gothic", size=9.5, color="1F2937")
+            thin_side = Side(border_style="thin", color="CBD5E1")
+            border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+            headers = list(summary.columns)
+            num_data_cols = len(headers)
+            # 데이터 열 바로 오른쪽에 1칸 여백을 두고 차트 영역 배치 (선택 항목 수에 무관하게 겹침 방지)
+            spacer_col = num_data_cols + 1
+            chart_col = num_data_cols + 2
+            banner_end_col = chart_col + 11
+
+            stem_name = os.path.splitext(os.path.basename(self.csv_path))[0]
+            ws.merge_cells(start_row=1, start_column=chart_col, end_row=1, end_column=banner_end_col)
+            banner_cell = ws.cell(1, chart_col, f"■ {stem_name} 차량 데이터 평가 결과 분석")
+            banner_cell.font = title_font
+            banner_cell.fill = navy_fill
+            banner_cell.alignment = Alignment(horizontal="left", vertical="center")
+            ws.row_dimensions[1].height = 26
+
+            for c_idx, h in enumerate(headers, start=1):
+                cell = ws.cell(1, c_idx, h)
+                cell.fill = navy_fill
+                cell.font = white_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.border = border
+
+            col_formats = [time_fmt] + [m[2] for m in col_meta]
+            for r_idx, row in enumerate(summary.itertuples(index=False, name=None), start=2):
+                for c_idx, val in enumerate(row, start=1):
+                    v = None if (isinstance(val, float) and math.isnan(val)) else val
+                    cell = ws.cell(r_idx, c_idx, v)
+                    cell.font = data_font
+                    cell.border = border
+                    cell.number_format = col_formats[c_idx - 1]
+                    cell.alignment = Alignment(
+                        horizontal="center" if c_idx == 1 else "right",
+                        vertical="center",
+                    )
+
+            ws.freeze_panes = "A2"
+
+            # 열 너비 설정
+            for c_idx, h in enumerate(headers, start=1):
+                width = max(13, min(26, len(h) * 1.45 + 4))
+                ws.column_dimensions[get_column_letter(c_idx)].width = width
+            ws.column_dimensions[get_column_letter(spacer_col)].width = 3.0
+            for c_idx in range(chart_col, banner_end_col + 1):
+                ws.column_dimensions[get_column_letter(c_idx)].width = 11.5
+
+            # 차트 생성
+            self.progress.emit("2단계: 엑셀 시계열 및 2중 축 차트 생성 중...", 72)
+            max_row = len(summary) + 1
+            cats = Reference(ws, min_col=1, min_row=2, max_row=max_row)
+            tick_skip = compute_tick_skip(len(summary))
+            chart_col_letter = get_column_letter(chart_col)
+
+            row_anchor = 3
+            for i, (raw_name, disp, _, _, color_hex) in enumerate(col_meta):
+                col_idx = i + 2
+                ch = LineChart()
+                ch.title = disp
+                ch.title.overlay = False
+                ch.x_axis.title = time_label
+                ch.x_axis.title.overlay = False
+                ch.x_axis.tickLblSkip = tick_skip
+                ch.x_axis.tickMarkSkip = tick_skip
+                ch.x_axis.majorGridlines = make_dashed_gridlines()
+                ch.x_axis.delete = False
+                ch.y_axis.title = disp
+                ch.y_axis.title.overlay = False
+                ch.y_axis.majorGridlines = make_dashed_gridlines()
+                ch.y_axis.delete = False
+                ch.legend = None
+                ch.width = 24.5
+                ch.height = 7.5
+                ch.add_data(Reference(ws, min_col=col_idx, min_row=1, max_row=max_row), titles_from_data=True)
+                ch.set_categories(cats)
+                if ch.series:
+                    ch.series[0].graphicalProperties.line.solidFill = color_hex
+                    ch.series[0].graphicalProperties.line.width = 14000
+                ws.add_chart(ch, f"{chart_col_letter}{row_anchor}")
+                row_anchor += 17
+
+            # 2중 축 비교 차트
+            dual_labels = None
+            if self.dual_axis_pair:
+                raw1, raw2 = self.dual_axis_pair
+                if raw1 in raw_to_display and raw2 in raw_to_display and raw1 != raw2:
+                    idx1 = signal_raw_cols.index(raw1)
+                    idx2 = signal_raw_cols.index(raw2)
+                    disp1, color1 = col_meta[idx1][1], col_meta[idx1][4]
+                    disp2, color2 = col_meta[idx2][1], col_meta[idx2][4]
+                    if color1 == color2:
+                        color2 = "DC2626" if color1 != "DC2626" else "1D4ED8"
+                    dual_labels = (disp1, disp2, color1, color2)
+
+                    c1 = LineChart()
+                    c1.title = f"{disp1} vs {disp2} (2중 축)"
+                    c1.title.overlay = False
+                    c1.x_axis.title = time_label
+                    c1.x_axis.title.overlay = False
+                    c1.x_axis.tickLblSkip = tick_skip
+                    c1.x_axis.tickMarkSkip = tick_skip
+                    c1.x_axis.majorGridlines = make_dashed_gridlines()
+                    c1.x_axis.delete = False
+                    c1.y_axis.title = disp1
+                    c1.y_axis.title.overlay = False
+                    c1.y_axis.majorGridlines = make_dashed_gridlines()
+                    c1.y_axis.delete = False
+                    c1.width = 24.5
+                    c1.height = 9.0
+                    c1.legend.position = "t"
+                    c1.legend.overlay = False
+                    c1.add_data(Reference(ws, min_col=idx1 + 2, min_row=1, max_row=max_row), titles_from_data=True)
+                    c1.set_categories(cats)
+                    if c1.series:
+                        c1.series[0].graphicalProperties.line.solidFill = color1
+                        c1.series[0].graphicalProperties.line.width = 14000
+
+                    c2 = LineChart()
+                    c2.y_axis.axId = 200
+                    c2.y_axis.title = disp2
+                    c2.y_axis.title.overlay = False
+                    c2.y_axis.majorGridlines = None
+                    c2.y_axis.crosses = "max"
+                    c2.y_axis.delete = False
+                    c2.add_data(Reference(ws, min_col=idx2 + 2, min_row=1, max_row=max_row), titles_from_data=True)
+                    c2.set_categories(cats)
+                    if c2.series:
+                        c2.series[0].graphicalProperties.line.solidFill = color2
+                        c2.series[0].graphicalProperties.line.width = 14000
+
+                    c1 += c2
+                    ws.add_chart(c1, f"{chart_col_letter}{row_anchor}")
+                    row_anchor += 20
+
+            # 기초 통계 및 공회전 요약 계산
+            stats_rows = []
+            for raw_name, disp, _, _, _ in col_meta:
+                s = summary[disp].dropna()
+                unit = disp[disp.find("(") + 1:disp.find(")")] if ("(" in disp and ")" in disp) else "-"
+                if len(s) > 0:
+                    stats_rows.append(
+                        {
+                            "raw": raw_name,
+                            "name": disp,
+                            "min": float(s.min()),
+                            "mean": float(s.mean()),
+                            "max": float(s.max()),
+                            "std": float(s.std()) if len(s) > 1 else 0.0,
+                            "unit": unit,
+                        }
+                    )
+                else:
+                    stats_rows.append(
+                        {"raw": raw_name, "name": disp, "min": 0.0, "mean": 0.0, "max": 0.0, "std": 0.0, "unit": unit}
+                    )
+
+            idle_summary = None
+            t_series = metric_df["_time_val"]
+            total_span_s = float(t_series.iloc[-1] - t_series.iloc[0]) if len(t_series) > 1 else 0.0
+            dt = t_series.diff()
+            valid_dt = dt[(dt > 0) & (dt < 60)]
+            med_dt = float(valid_dt.median()) if len(valid_dt) > 0 else (1.0 if self.agg_mode == "1s" else 0.1)
+            dt = dt.where((dt > 0) & (dt < 60), med_dt)
+
+            total_dt = float(dt.sum()) if len(dt) > 0 else 0.0
+            dist_km = (
+                float((metric_df[auto_spd_raw].fillna(0) * dt / 3600.0).sum())
+                if auto_spd_raw and auto_spd_raw in metric_df.columns
+                else 0.0
+            )
+            fuel_l = (
+                float((metric_df[auto_fuel_raw].fillna(0) * dt / 3600.0).sum())
+                if auto_fuel_raw and auto_fuel_raw in metric_df.columns
+                else 0.0
+            )
+            fe = (dist_km / fuel_l) if (auto_spd_raw and fuel_l > 0) else 0.0
+            idle_sec = 0.0
+            idle_pct = 0.0
+            idle_fuel = 0.0
+            idle_fuel_pct = 0.0
+            if auto_spd_raw and auto_rpm_raw and auto_spd_raw in metric_df.columns and auto_rpm_raw in metric_df.columns:
+                idle_m = (metric_df[auto_spd_raw] < 1.0) & (metric_df[auto_rpm_raw] >= 100)
+                idle_sec = float(dt[idle_m].sum())
+                idle_pct = (idle_sec / total_dt * 100.0) if total_dt > 0 else 0.0
+                if auto_fuel_raw and auto_fuel_raw in metric_df.columns:
+                    idle_fuel = float((metric_df.loc[idle_m, auto_fuel_raw].fillna(0) * dt[idle_m] / 3600.0).sum())
+                    idle_fuel_pct = (idle_fuel / fuel_l * 100.0) if fuel_l > 0 else 0.0
+
+            motor_sec = 0.0
+            motor_pct = 0.0
+            if auto_mot_raw and auto_mot_raw in metric_df.columns:
+                mot_s = metric_df[auto_mot_raw].fillna(0)
+                # 비정상 스파이크(예: 32767) 제외, 절대값 50 RPM 이상을 모터 구동으로 판정
+                mot_m = (mot_s.abs() >= 50.0) & (mot_s.abs() < 20000.0)
+                motor_sec = float(dt[mot_m].sum())
+                motor_pct = (motor_sec / total_dt * 100.0) if total_dt > 0 else 0.0
+
+            soc_start = soc_end = soc_min = soc_max = None
+            if auto_soc_raw and auto_soc_raw in metric_df.columns:
+                soc_s = metric_df[auto_soc_raw].dropna()
+                if len(soc_s) > 0:
+                    soc_start = float(soc_s.iloc[0])
+                    soc_end = float(soc_s.iloc[-1])
+                    soc_min = float(soc_s.min())
+                    soc_max = float(soc_s.max())
+
+            summary_parts: list[str] = []
+            if auto_spd_raw and auto_fuel_raw and auto_rpm_raw:
+                summary_parts.append(
+                    f"추정 주행거리: {dist_km:.2f} km | 누적 연료: {fuel_l:.2f} L | 통합 연비: {fe:.2f} km/L | "
+                    f"정차 공회전 비중: {idle_pct:.1f}% ({idle_sec:,.1f}초) | 공회전 연료 비중: {idle_fuel_pct:.1f}% ({idle_fuel:.2f} L)"
+                )
+            elif auto_fuel_raw:
+                avg_fr = (fuel_l / (total_dt / 3600.0)) if total_dt > 0 else 0.0
+                summary_parts.append(f"누적 연료 소비량: {fuel_l:.2f} L | 평균 연료소모율: {avg_fr:.2f} L/h")
+            if auto_mot_raw and motor_sec > 0:
+                summary_parts.append(f"모터(ePTO) 구동 비중: {motor_pct:.1f}% ({motor_sec:,.1f}초)")
+            if soc_start is not None and soc_end is not None:
+                summary_parts.append(f"배터리 SOC: {soc_start:.1f}% → {soc_end:.1f}% (최저 {soc_min:.1f}% / 최고 {soc_max:.1f}%)")
+            idle_summary = " | ".join(summary_parts) if summary_parts else None
+
+            fuel_metrics = {
+                "has_fuel": bool(auto_fuel_raw),
+                "fuel_col": auto_fuel_raw or "",
+                "has_speed": bool(auto_spd_raw),
+                "speed_col": auto_spd_raw or "",
+                "has_rpm": bool(auto_rpm_raw),
+                "rpm_col": auto_rpm_raw or "",
+                "has_idle": bool(auto_spd_raw and auto_rpm_raw and auto_fuel_raw),
+                "has_motor": bool(auto_mot_raw and motor_sec > 0),
+                "motor_col": auto_mot_raw or "",
+                "motor_sec": motor_sec,
+                "motor_pct": motor_pct,
+                "has_soc": soc_start is not None,
+                "soc_start": soc_start,
+                "soc_end": soc_end,
+                "total_dt": total_dt,
+                "dist_km": dist_km,
+                "fuel_l": fuel_l,
+                "fe": fe,
+                "idle_sec": idle_sec,
+                "idle_pct": idle_pct,
+                "idle_fuel": idle_fuel,
+                "idle_fuel_pct": idle_fuel_pct,
+            }
+
+            if self.include_summary:
+                self.progress.emit("2단계: 엑셀 하단 기초 통계·공회전 요약 작성 중...", 86)
+                sr = row_anchor
+                table_end_col = chart_col + 10
+
+                ws.merge_cells(start_row=sr, start_column=chart_col, end_row=sr, end_column=table_end_col)
+                h_cell = ws.cell(
+                    sr,
+                    chart_col,
+                    f"■ 차트 종합 기초 통계 요약 ({len(summary):,}포인트 / 측정 구간 {total_span_s:,.1f}초, {total_span_s / 60:.1f}분)",
+                )
+                h_cell.font = white_font
+                h_cell.fill = navy_fill
+                h_cell.alignment = Alignment(horizontal="left", vertical="center")
+                ws.row_dimensions[sr].height = 24
+
+                sub_h = [
+                    (chart_col, chart_col + 2, "항목"),
+                    (chart_col + 3, chart_col + 4, "최소"),
+                    (chart_col + 5, chart_col + 6, "평균"),
+                    (chart_col + 7, chart_col + 8, "최대"),
+                    (chart_col + 9, chart_col + 9, "표준편차"),
+                    (chart_col + 10, chart_col + 10, "단위"),
+                ]
+                for cs, ce, txt in sub_h:
+                    if ce > cs:
+                        ws.merge_cells(start_row=sr + 1, start_column=cs, end_row=sr + 1, end_column=ce)
+                    c = ws.cell(sr + 1, cs, txt)
+                    c.font = bold_f
+                    c.fill = hl_fill
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+                    for cc in range(cs, ce + 1):
+                        ws.cell(sr + 1, cc).border = border
+                        ws.cell(sr + 1, cc).fill = hl_fill
+                ws.row_dimensions[sr + 1].height = 21
+
+                cur_r = sr + 2
+                for st in stats_rows:
+                    vals = [
+                        (chart_col, chart_col + 2, st["name"], bold_f, "left"),
+                        (chart_col + 3, chart_col + 4, f"{st['min']:.2f}", data_font, "right"),
+                        (chart_col + 5, chart_col + 6, f"{st['mean']:.2f}", blue_b, "right"),
+                        (chart_col + 7, chart_col + 8, f"{st['max']:.2f}", blue_b, "right"),
+                        (chart_col + 9, chart_col + 9, f"{st['std']:.2f}", data_font, "right"),
+                        (chart_col + 10, chart_col + 10, st["unit"], data_font, "center"),
+                    ]
+                    for cs, ce, val, fnt, aln in vals:
+                        if ce > cs:
+                            ws.merge_cells(start_row=cur_r, start_column=cs, end_row=cur_r, end_column=ce)
+                        c = ws.cell(cur_r, cs, val)
+                        c.font = fnt
+                        c.alignment = Alignment(horizontal=aln, vertical="center")
+                        for cc in range(cs, ce + 1):
+                            ws.cell(cur_r, cc).border = border
+                    ws.row_dimensions[cur_r].height = 21
+                    cur_r += 1
+
+                if idle_summary:
+                    ws.merge_cells(start_row=cur_r + 1, start_column=chart_col, end_row=cur_r + 1, end_column=table_end_col)
+                    c = ws.cell(cur_r + 1, chart_col, idle_summary)
+                    c.font = blue_b
+                    c.fill = hl_fill
+                    c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    for cc in range(chart_col, table_end_col + 1):
+                        ws.cell(cur_r + 1, cc).border = border
+                        ws.cell(cur_r + 1, cc).fill = hl_fill
+                    ws.row_dimensions[cur_r + 1].height = 30
+
+            # 차트 영역 행 높이 균일화
+            for r in range(2, max(row_anchor + 10, 60)):
+                if ws.row_dimensions[r].height is None:
+                    ws.row_dimensions[r].height = 15.5
+
+            self.progress.emit("2단계: 엑셀 파일 저장 중...", 95)
+            wb.save(out_xlsx)
+
+            chart_cnt = len(ws._charts)
+            self.log_msg.emit(f"  => 엑셀 및 차트 저장 완료: {out_xlsx}")
+            self.log_msg.emit(
+                f"     (시트: '요약', {len(summary):,}행 × {len(headers)}열, 엑셀 차트 {chart_cnt}종 생성)"
+            )
+            if idle_summary:
+                self.log_msg.emit(f"     {idle_summary}")
+
+            self.progress.emit("② 엑셀 파일 생성 및 그래프 그리기가 완료되었습니다!", 100)
+            self.finished_ok.emit(
+                {
+                    "xlsx_path": out_xlsx,
+                    "summary_df": summary,
+                    "time_label": time_label,
+                    "col_meta": col_meta,
+                    "dual_labels": dual_labels,
+                    "stats_rows": stats_rows,
+                    "idle_summary": idle_summary,
+                    "fuel_metrics": fuel_metrics,
+                    "chart_count": chart_cnt,
+                    "total_span_s": total_span_s,
+                }
+            )
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+# =============================================================================
+# 드래그 앤 드롭 전용 위젯
+# =============================================================================
+class DropZoneWidget(QFrame):
+    files_dropped = pyqtSignal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+        self.setObjectName("dropZone")
+        self.setMinimumHeight(54)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(14, 8, 14, 8)
+        self.label = QLabel(
+            "여기에 .blf 파일, .csv 파일 또는 DBC 폴더를 끌어다 놓으세요 (Drag & Drop)  |  또는 아래 버튼으로 선택"
+        )
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label.setStyleSheet("color: #1D4ED8; font-weight: bold; font-size: 10pt; border: none; background: transparent;")
+        lay.addWidget(self.label)
+        self._set_highlight(False)
+
+    def _set_highlight(self, active: bool):
+        if active:
+            self.setStyleSheet(
+                "QFrame#dropZone { background-color: #DBEAFE; border: 2px dashed #1D4ED8; border-radius: 8px; }"
+            )
+        else:
+            self.setStyleSheet(
+                "QFrame#dropZone { background-color: #EFF6FF; border: 2px dashed #93C5FD; border-radius: 8px; }"
+            )
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self._set_highlight(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._set_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent):
+        self._set_highlight(False)
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self.files_dropped.emit(paths)
+            event.acceptProposedAction()
+
+
+# =============================================================================
+# 메인 PyQt6 윈도우
+# =============================================================================
+class BLFAnalyzerWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("차량 평가 데이터 분석기")
+        self.resize(1180, 820)
+        self.setMinimumSize(960, 700)
+        self.setAcceptDrops(True)
+
+        self.script_dir = (
+            os.path.dirname(sys.executable)
+            if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__))
+        )
+
+        self.xlsx_path = ""
+        self.csv_columns: list[str] = []
+        self.time_col: str = "Time_s"
+        self._updating_list = False
+        self._worker: QThread | None = None
+        self.dbc_units: dict[str, str] = {}
+        self._dbc_units_dir: str = ""
+        self.custom_names_path = os.path.join(self.script_dir, "signal_names.json")
+        self.custom_names: dict[str, str] = self._load_custom_names()
+        self.last_fuel_metrics: dict | None = None
+
+        self._apply_global_style()
+        self._build_ui()
+        self._init_toast_overlay()
+        self._auto_detect_initial_files()
+
+        if not HAS_CAN_LIBS:
+            self.log("[안내] python-can / cantools가 설치되지 않아 ① BLF→CSV 기능은 패키지 설치 후 사용 가능합니다.")
+
+    def _apply_global_style(self):
+        self.setStyleSheet(
+            """
+            QMainWindow {
+                background-color: #F8FAFC;
+            }
+            QWidget {
+                font-family: "Malgun Gothic", "Segoe UI", sans-serif;
+                font-size: 9.5pt;
+                color: #1E293B;
+            }
+            QGroupBox {
+                font-weight: bold;
+                color: #0F172A;
+                border: 1px solid #CBD5E1;
+                border-radius: 8px;
+                margin-top: 10px;
+                padding: 12px 10px 10px 10px;
+                background-color: #FFFFFF;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 6px;
+                color: #1E3A8A;
+            }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
+                border: 1px solid #CBD5E1;
+                border-radius: 5px;
+                padding: 4px 8px;
+                background-color: #FFFFFF;
+                min-height: 20px;
+            }
+            QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+                border: 1.5px solid #2563EB;
+            }
+            QPushButton {
+                border: 1px solid #CBD5E1;
+                border-radius: 6px;
+                padding: 6px 12px;
+                background-color: #F1F5F9;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: #E2E8F0;
+            }
+            QPushButton:disabled {
+                background-color: #E2E8F0;
+                color: #94A3B8;
+                border-color: #CBD5E1;
+            }
+            QPushButton#primaryBlue {
+                background-color: #1D4ED8;
+                color: #FFFFFF;
+                border: none;
+                padding: 9px 16px;
+                font-size: 10pt;
+            }
+            QPushButton#primaryBlue:hover {
+                background-color: #1E40AF;
+            }
+            QPushButton#primaryBlue:disabled {
+                background-color: #CBD5E1;
+                color: #64748B;
+            }
+            QPushButton#primaryGreen {
+                background-color: #059669;
+                color: #FFFFFF;
+                border: none;
+                padding: 10px 16px;
+                font-size: 10pt;
+            }
+            QPushButton#primaryGreen:hover {
+                background-color: #047857;
+            }
+            QPushButton#primaryGreen:disabled {
+                background-color: #CBD5E1;
+                color: #64748B;
+            }
+            QPushButton#darkBtn {
+                background-color: #334155;
+                color: #FFFFFF;
+                border: none;
+                padding: 6px 12px;
+            }
+            QPushButton#darkBtn:hover {
+                background-color: #1E293B;
+            }
+            QListWidget {
+                border: 1px solid #CBD5E1;
+                border-radius: 6px;
+                background-color: #FFFFFF;
+                outline: none;
+            }
+            QListWidget::item {
+                padding: 4px 6px;
+                border-bottom: 1px solid #F1F5F9;
+            }
+            QListWidget::item:hover {
+                background-color: #EFF6FF;
+            }
+            QProgressBar {
+                border: 1px solid #CBD5E1;
+                border-radius: 6px;
+                text-align: center;
+                background-color: #E2E8F0;
+                height: 18px;
+                font-weight: bold;
+                color: #0F172A;
+            }
+            QProgressBar::chunk {
+                background-color: #2563EB;
+                border-radius: 5px;
+            }
+            QTabWidget::pane {
+                border: 1px solid #CBD5E1;
+                border-radius: 6px;
+                background-color: #FFFFFF;
+            }
+            QTabBar::tab {
+                background: #E2E8F0;
+                color: #334155;
+                padding: 7px 16px;
+                margin-right: 3px;
+                border-top-left-radius: 6px;
+                border-top-right-radius: 6px;
+                font-weight: bold;
+            }
+            QTabBar::tab:selected {
+                background: #FFFFFF;
+                color: #1D4ED8;
+                border: 1px solid #CBD5E1;
+                border-bottom-color: #FFFFFF;
+            }
+            """
+        )
+
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_lay = QVBoxLayout(central)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+
+        # 상단 헤더 배너
+        header = QFrame()
+        header.setStyleSheet("background-color: #1C2541;")
+        header.setFixedHeight(56)
+        h_lay = QHBoxLayout(header)
+        h_lay.setContentsMargins(18, 0, 18, 0)
+
+        lbl_title = QLabel("차량 평가 데이터 분석기")
+        lbl_title.setStyleSheet("color: #FFFFFF; font-size: 13.5pt; font-weight: bold;")
+        h_lay.addWidget(lbl_title)
+        h_lay.addStretch()
+
+        self.btn_open_folder = QPushButton("결과 폴더 열기")
+        self.btn_open_folder.setObjectName("darkBtn")
+        self.btn_open_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_folder.clicked.connect(self._open_output_folder)
+        h_lay.addWidget(self.btn_open_folder)
+
+        root_lay.addWidget(header)
+
+        # 본문 컨테이너
+        body = QWidget()
+        b_lay = QVBoxLayout(body)
+        b_lay.setContentsMargins(14, 12, 14, 12)
+        b_lay.setSpacing(10)
+        root_lay.addWidget(body, 1)
+
+        # 0. 드래그 앤 드롭 존
+        self.drop_zone = DropZoneWidget()
+        self.drop_zone.files_dropped.connect(self._handle_dropped_paths)
+        b_lay.addWidget(self.drop_zone)
+
+        # 1. ① BLF -> CSV 변환 섹션
+        step1_group = QGroupBox(" 1단계: BLF → CSV 변환 (결과 CSV는 BLF와 동일 폴더·동일 이름으로 저장) ")
+        s1_grid = QGridLayout(step1_group)
+        s1_grid.setSpacing(8)
+
+        s1_grid.addWidget(QLabel("BLF 파일:"), 0, 0)
+        self.ed_blf = QLineEdit()
+        self.ed_blf.setPlaceholderText("변환할 .blf 파일을 선택하거나 위 영역에 끌어다 놓으세요...")
+        s1_grid.addWidget(self.ed_blf, 0, 1)
+        self.btn_browse_blf = QPushButton("BLF 찾기")
+        self.btn_browse_blf.clicked.connect(self._browse_blf)
+        s1_grid.addWidget(self.btn_browse_blf, 0, 2)
+
+        s1_grid.addWidget(QLabel("DBC 폴더:"), 1, 0)
+        self.ed_dbc = QLineEdit()
+        self.ed_dbc.setPlaceholderText(".dbc 파일들이 들어있는 폴더를 선택하세요 (BLF 선택 시 자동 탐색)")
+        s1_grid.addWidget(self.ed_dbc, 1, 1)
+        self.btn_browse_dbc = QPushButton("폴더 찾기")
+        self.btn_browse_dbc.clicked.connect(self._browse_dbc_dir)
+        s1_grid.addWidget(self.btn_browse_dbc, 1, 2)
+
+        opt1_lay = QHBoxLayout()
+        opt1_lay.addWidget(QLabel("CSV 시간 간격:"))
+        self.rb_100ms = QRadioButton("0.1초")
+        self.rb_500ms = QRadioButton("0.5초 (권장)")
+        self.rb_1s = QRadioButton("1초 (경량)")
+        self.rb_raw = QRadioButton("원본 (대용량)")
+        self.rb_500ms.setChecked(True)
+        self.resample_group = QButtonGroup(self)
+        self.resample_group.addButton(self.rb_100ms)
+        self.resample_group.addButton(self.rb_500ms)
+        self.resample_group.addButton(self.rb_1s)
+        self.resample_group.addButton(self.rb_raw)
+        opt1_lay.addWidget(self.rb_100ms)
+        opt1_lay.addWidget(self.rb_500ms)
+        opt1_lay.addWidget(self.rb_1s)
+        opt1_lay.addWidget(self.rb_raw)
+        opt1_lay.addStretch()
+
+        self.btn_run_csv = QPushButton("① BLF → CSV 변환 실행")
+        self.btn_run_csv.setObjectName("primaryBlue")
+        self.btn_run_csv.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_run_csv.setMinimumWidth(210)
+        self.btn_run_csv.clicked.connect(self._run_step1_csv)
+        opt1_lay.addWidget(self.btn_run_csv)
+
+        s1_grid.addLayout(opt1_lay, 2, 0, 1, 3)
+        b_lay.addWidget(step1_group)
+
+        # 2. 메인 스플리터 (좌: ② CSV 차량 데이터 선택 / 우: 그래프·요약·로그 뷰어)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+        b_lay.addWidget(splitter, 1)
+
+        # --- 좌측: CSV 데이터 선택 & 엑셀/그래프 실행 패널 ---
+        left_group = QGroupBox(" 2단계: CSV 차량 데이터 선택 → 동일 이름 엑셀(.xlsx) 생성 & 그래프 ")
+        l_lay = QVBoxLayout(left_group)
+        l_lay.setSpacing(8)
+
+        csv_row = QHBoxLayout()
+        csv_row.addWidget(QLabel("CSV:"))
+        self.ed_csv = QLineEdit()
+        self.ed_csv.setPlaceholderText("① 변환 후 자동 연결되거나 기존 CSV를 불러오세요")
+        csv_row.addWidget(self.ed_csv, 1)
+        self.btn_browse_csv = QPushButton("CSV 열기")
+        self.btn_browse_csv.clicked.connect(self._browse_csv)
+        csv_row.addWidget(self.btn_browse_csv)
+        l_lay.addLayout(csv_row)
+
+        # 검색 & 선택 보조 버튼
+        search_row = QHBoxLayout()
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("차량 데이터(시그널명/한글명) 검색...")
+        self.ed_search.setClearButtonEnabled(True)
+        self.ed_search.textChanged.connect(self._filter_signal_list)
+        search_row.addWidget(self.ed_search, 1)
+        self.lbl_sel_count = QLabel("선택: 0개")
+        self.lbl_sel_count.setStyleSheet("color: #1D4ED8; font-weight: bold;")
+        search_row.addWidget(self.lbl_sel_count)
+        l_lay.addLayout(search_row)
+
+        quick_row = QHBoxLayout()
+        self.btn_sel_core = QPushButton("핵심 항목")
+        self.btn_sel_core.setToolTip("엔진 RPM, 차량속도, 연료소모율 등 기본 핵심 항목 선택")
+        self.btn_sel_core.clicked.connect(self._select_core_signals)
+        self.btn_sel_all = QPushButton("표시 항목 전체")
+        self.btn_sel_all.clicked.connect(lambda: self._set_visible_checked(True))
+        self.btn_sel_none = QPushButton("전체 해제")
+        self.btn_sel_none.clicked.connect(lambda: self._set_all_checked(False))
+        self.btn_edit_name = QPushButton("한글명 편집")
+        self.btn_edit_name.setToolTip("선택한 항목의 한글 이름을 직접 수정 (더블클릭으로도 가능)")
+        self.btn_edit_name.clicked.connect(self._edit_current_signal_name)
+        quick_row.addWidget(self.btn_sel_core)
+        quick_row.addWidget(self.btn_sel_all)
+        quick_row.addWidget(self.btn_sel_none)
+        quick_row.addWidget(self.btn_edit_name)
+        l_lay.addLayout(quick_row)
+
+        lbl_hint = QLabel("항목 더블클릭 시 한글명 수정 가능 · 엑셀/그래프에는 한글 이름만 출력됩니다.")
+        lbl_hint.setStyleSheet("color: #64748B; font-size: 8.5pt;")
+        l_lay.addWidget(lbl_hint)
+
+        # 체크박스 시그널 리스트
+        self.list_signals = QListWidget()
+        self.list_signals.itemChanged.connect(self._on_signal_item_changed)
+        self.list_signals.itemDoubleClicked.connect(self._edit_signal_item_name)
+        l_lay.addWidget(self.list_signals, 1)
+
+        # 엑셀 & 그래프 세부 옵션
+        opt2_box = QFrame()
+        opt2_box.setStyleSheet("QFrame { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; }")
+        opt2_lay = QVBoxLayout(opt2_box)
+        opt2_lay.setContentsMargins(8, 8, 8, 8)
+        opt2_lay.setSpacing(6)
+
+        agg_row = QHBoxLayout()
+        agg_row.addWidget(QLabel("엑셀 집계:"))
+        self.rb_agg_1s = QRadioButton("1초 평균 (권장)")
+        self.rb_agg_raw = QRadioButton("CSV 원본 유지")
+        self.rb_agg_1s.setChecked(True)
+        self.agg_group = QButtonGroup(self)
+        self.agg_group.addButton(self.rb_agg_1s)
+        self.agg_group.addButton(self.rb_agg_raw)
+        agg_row.addWidget(self.rb_agg_1s)
+        agg_row.addWidget(self.rb_agg_raw)
+        agg_row.addStretch()
+        opt2_lay.addLayout(agg_row)
+
+        self.chk_dual = QCheckBox("2중 축 비교 차트 추가")
+        self.chk_dual.setChecked(True)
+        self.chk_dual.toggled.connect(self._toggle_dual_combos)
+        opt2_lay.addWidget(self.chk_dual)
+
+        dual_row = QHBoxLayout()
+        dual_row.addWidget(QLabel("좌축:"))
+        self.cb_dual_1 = QComboBox()
+        self.cb_dual_1.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        dual_row.addWidget(self.cb_dual_1, 1)
+        dual_row.addWidget(QLabel("우축:"))
+        self.cb_dual_2 = QComboBox()
+        self.cb_dual_2.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        dual_row.addWidget(self.cb_dual_2, 1)
+        opt2_lay.addLayout(dual_row)
+
+        self.chk_summary = QCheckBox("엑셀 차트 하단에 기초 통계 및 공회전 요약 표 추가")
+        self.chk_summary.setChecked(True)
+        opt2_lay.addWidget(self.chk_summary)
+
+        l_lay.addWidget(opt2_box)
+
+        # 실행 버튼
+        act2_row = QHBoxLayout()
+        self.btn_run_excel = QPushButton("② 엑셀 생성 + 그래프 그리기")
+        self.btn_run_excel.setObjectName("primaryGreen")
+        self.btn_run_excel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_run_excel.clicked.connect(self._run_step2_excel_and_chart)
+        act2_row.addWidget(self.btn_run_excel, 1)
+
+        self.btn_open_xlsx = QPushButton("엑셀 열기")
+        self.btn_open_xlsx.setEnabled(False)
+        self.btn_open_xlsx.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_xlsx.clicked.connect(self._open_excel_file)
+        act2_row.addWidget(self.btn_open_xlsx)
+        l_lay.addLayout(act2_row)
+
+        splitter.addWidget(left_group)
+
+        # --- 우측: 그래프 미리보기 / 기초 통계 / 실행 로그 탭 ---
+        self.tabs = QTabWidget()
+
+        # 탭 1: 그래프 미리보기
+        tab_chart = QWidget()
+        tc_lay = QVBoxLayout(tab_chart)
+        tc_lay.setContentsMargins(6, 6, 6, 6)
+        tc_lay.setSpacing(4)
+
+        self.figure = Figure(figsize=(8, 5), dpi=100)
+        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self.chart_scroll = QScrollArea()
+        self.chart_scroll.setWidgetResizable(True)
+        self.chart_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.chart_container = QWidget()
+        self.chart_container_lay = QVBoxLayout(self.chart_container)
+        self.chart_container_lay.setContentsMargins(0, 0, 0, 0)
+        self.chart_container_lay.addWidget(self.canvas)
+        self.chart_scroll.setWidget(self.chart_container)
+        tc_lay.addWidget(self.chart_scroll, 1)
+        self._draw_empty_chart_placeholder()
+
+        self.tabs.addTab(tab_chart, "📈 그래프 미리보기")
+
+        # 탭 2: 통계 요약 + 연료비 절감 / CO2 감축량 계산기
+        tab_stats = QWidget()
+        ts_outer = QVBoxLayout(tab_stats)
+        ts_outer.setContentsMargins(0, 0, 0, 0)
+
+        stats_scroll = QScrollArea()
+        stats_scroll.setWidgetResizable(True)
+        stats_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        stats_inner = QWidget()
+        ts_lay = QVBoxLayout(stats_inner)
+        ts_lay.setContentsMargins(10, 10, 10, 10)
+        ts_lay.setSpacing(10)
+
+        self.lbl_idle_banner = QLabel("엑셀 생성 후 항목별 통계 및 주행·공회전 분석 요약이 여기에 표시됩니다.")
+        self.lbl_idle_banner.setWordWrap(True)
+        self.lbl_idle_banner.setStyleSheet(
+            "background-color: #EFF6FF; color: #1E3A8A; border: 1px solid #BFDBFE; "
+            "border-radius: 6px; padding: 10px; font-weight: bold;"
+        )
+        ts_lay.addWidget(self.lbl_idle_banner)
+
+        # 연료비 절감 & CO2 감축량 계산기 그룹
+        eco_group = QGroupBox(" 연료비 절감 · CO₂ 감축량 계산기 (입력 변경 시 즉시 재계산) ")
+        eco_lay = QVBoxLayout(eco_group)
+        eco_lay.setSpacing(8)
+
+        inp_grid = QGridLayout()
+        inp_grid.setSpacing(6)
+
+        inp_grid.addWidget(QLabel("연료 종류:"), 0, 0)
+        self.cb_fuel_type = QComboBox()
+        self.cb_fuel_type.addItem("경유 (디젤 · 2.58 kg/L)", ("diesel", 1650.0, 2.58))
+        self.cb_fuel_type.addItem("휘발유 (가솔린 · 2.10 kg/L)", ("gasoline", 1700.0, 2.10))
+        self.cb_fuel_type.addItem("LPG (1.87 kg/L)", ("lpg", 1050.0, 1.87))
+        self.cb_fuel_type.addItem("직접 입력", ("custom", 1650.0, 2.58))
+        self.cb_fuel_type.currentIndexChanged.connect(self._on_fuel_type_changed)
+        inp_grid.addWidget(self.cb_fuel_type, 0, 1)
+
+        inp_grid.addWidget(QLabel("연료 단가 (원/L):"), 0, 2)
+        self.sp_fuel_price = QDoubleSpinBox()
+        self.sp_fuel_price.setRange(0.0, 20000.0)
+        self.sp_fuel_price.setDecimals(0)
+        self.sp_fuel_price.setSingleStep(50.0)
+        self.sp_fuel_price.setValue(1650.0)
+        self.sp_fuel_price.setSuffix(" 원/L")
+        self.sp_fuel_price.valueChanged.connect(self._recalc_fuel_and_co2)
+        inp_grid.addWidget(self.sp_fuel_price, 0, 3)
+
+        inp_grid.addWidget(QLabel("CO₂ 배출계수:"), 1, 0)
+        self.sp_co2_factor = QDoubleSpinBox()
+        self.sp_co2_factor.setRange(0.01, 10.0)
+        self.sp_co2_factor.setDecimals(2)
+        self.sp_co2_factor.setSingleStep(0.05)
+        self.sp_co2_factor.setValue(2.58)
+        self.sp_co2_factor.setSuffix(" kg/L")
+        self.sp_co2_factor.valueChanged.connect(self._recalc_fuel_and_co2)
+        inp_grid.addWidget(self.sp_co2_factor, 1, 1)
+
+        inp_grid.addWidget(QLabel("일일 운행시간:"), 1, 2)
+        self.sp_daily_hours = QDoubleSpinBox()
+        self.sp_daily_hours.setRange(0.5, 24.0)
+        self.sp_daily_hours.setDecimals(1)
+        self.sp_daily_hours.setSingleStep(0.5)
+        self.sp_daily_hours.setValue(8.0)
+        self.sp_daily_hours.setSuffix(" 시간/일")
+        self.sp_daily_hours.valueChanged.connect(self._recalc_fuel_and_co2)
+        inp_grid.addWidget(self.sp_daily_hours, 1, 3)
+
+        inp_grid.addWidget(QLabel("연간 운행일수:"), 2, 0)
+        self.sp_annual_days = QSpinBox()
+        self.sp_annual_days.setRange(1, 365)
+        self.sp_annual_days.setValue(260)
+        self.sp_annual_days.setSuffix(" 일/년")
+        self.sp_annual_days.valueChanged.connect(self._recalc_fuel_and_co2)
+        inp_grid.addWidget(self.sp_annual_days, 2, 1)
+
+        inp_grid.addWidget(QLabel("절감 산정 기준:"), 2, 2)
+        self.cb_saving_mode = QComboBox()
+        self.cb_saving_mode.addItem("정차 공회전 절감 (실측 공회전 연료)", "idle")
+        self.cb_saving_mode.addItem("모터/ePTO 전기구동 절감 (실측 구동 비중)", "motor")
+        self.cb_saving_mode.addItem("목표 연료 절감률 직접 입력 (%)", "pct")
+        self.cb_saving_mode.addItem("기존 기준 연비 대비 개선 (km/L)", "baseline_fe")
+        self.cb_saving_mode.currentIndexChanged.connect(self._on_saving_mode_changed)
+        inp_grid.addWidget(self.cb_saving_mode, 2, 3)
+
+        self.lbl_saving_param = QLabel("공회전 절감 비율:")
+        inp_grid.addWidget(self.lbl_saving_param, 3, 0)
+        self.sp_saving_param = QDoubleSpinBox()
+        self.sp_saving_param.setRange(0.0, 100.0)
+        self.sp_saving_param.setDecimals(1)
+        self.sp_saving_param.setSingleStep(5.0)
+        self.sp_saving_param.setValue(100.0)
+        self.sp_saving_param.setSuffix(" %")
+        self.sp_saving_param.valueChanged.connect(self._recalc_fuel_and_co2)
+        inp_grid.addWidget(self.sp_saving_param, 3, 1)
+
+        self.lbl_est_fuel_rate = QLabel("기준 연료소모율:")
+        inp_grid.addWidget(self.lbl_est_fuel_rate, 3, 2)
+        self.sp_est_fuel_rate = QDoubleSpinBox()
+        self.sp_est_fuel_rate.setRange(0.1, 100.0)
+        self.sp_est_fuel_rate.setDecimals(2)
+        self.sp_est_fuel_rate.setSingleStep(0.5)
+        self.sp_est_fuel_rate.setValue(4.0)
+        self.sp_est_fuel_rate.setSuffix(" L/h")
+        self.sp_est_fuel_rate.setToolTip("CSV에 연료소모율(EngFuelRate) 시그널이 없을 때 사용할 기준 연료소모율(L/h)")
+        self.sp_est_fuel_rate.valueChanged.connect(self._recalc_fuel_and_co2)
+        inp_grid.addWidget(self.sp_est_fuel_rate, 3, 3)
+
+        self.btn_export_eco_xlsx = QPushButton("계산 결과 엑셀 시트('연료비·CO2분석')에 저장")
+        self.btn_export_eco_xlsx.setObjectName("primaryBlue")
+        self.btn_export_eco_xlsx.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export_eco_xlsx.setEnabled(False)
+        self.btn_export_eco_xlsx.clicked.connect(self._export_eco_sheet_to_excel)
+        inp_grid.addWidget(self.btn_export_eco_xlsx, 4, 0, 1, 4)
+
+        eco_lay.addLayout(inp_grid)
+
+        # 연료비 & CO2 결과 테이블
+        self.tbl_eco = QTableWidget(6, 4)
+        self.tbl_eco.setHorizontalHeaderLabels(["분석 항목", "측정 구간 실측", "연간 환산 (예상)", "환산 / 비고"])
+        self.tbl_eco.verticalHeader().setVisible(False)
+        self.tbl_eco.verticalHeader().setDefaultSectionSize(30)
+        self.tbl_eco.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_eco.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_eco.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tbl_eco.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.tbl_eco.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_eco.setAlternatingRowColors(True)
+        self.tbl_eco.setFixedHeight(216)
+        eco_lay.addWidget(self.tbl_eco)
+
+        # 계산식 안내 박스
+        self.lbl_formula = QLabel(
+            "적용 계산식:\n"
+            "• 누적 연료량(L) = Σ [연료소모율(L/h) × Δt(s) ÷ 3600]  (연료소모율 미포함 CSV는 기준 연료소모율(L/h) × 측정시간 적용)\n"
+            "• 연료비(원) = 연료량(L) × 연료 단가(원/L)   |   CO₂ 배출·감축량(kg) = 연료량(L) × CO₂ 배출계수(kg/L)\n"
+            "• 연간 환산 배수 = (일일 운행시간 × 3600 ÷ 측정시간(s)) × 연간 운행일수\n"
+            "• 소나무 식재 효과(그루/년) = 연간 CO₂ 감축량(kg) ÷ 6.6 (국립산림과학원 30년생 소나무 기준)"
+        )
+        self.lbl_formula.setWordWrap(True)
+        self.lbl_formula.setStyleSheet(
+            "background-color: #F8FAFC; color: #334155; border: 1px solid #CBD5E1; "
+            "border-radius: 6px; padding: 8px 10px; font-size: 8.5pt; line-height: 1.4;"
+        )
+        eco_lay.addWidget(self.lbl_formula)
+        ts_lay.addWidget(eco_group)
+
+        # 항목별 기초 통계 테이블
+        lbl_stat_hdr = QLabel("항목별 기초 통계 (최소 / 평균 / 최대 / 표준편차)")
+        lbl_stat_hdr.setStyleSheet("font-weight: bold; color: #1E3A8A; margin-top: 4px;")
+        ts_lay.addWidget(lbl_stat_hdr)
+
+        self.tbl_stats = QTableWidget(0, 6)
+        self.tbl_stats.setHorizontalHeaderLabels(["항목", "최소", "평균", "최대", "표준편차", "단위"])
+        self.tbl_stats.verticalHeader().setVisible(False)
+        self.tbl_stats.verticalHeader().setDefaultSectionSize(28)
+        self.tbl_stats.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        for col_i in range(1, 6):
+            self.tbl_stats.horizontalHeader().setSectionResizeMode(col_i, QHeaderView.ResizeMode.Stretch)
+        self.tbl_stats.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.tbl_stats.setAlternatingRowColors(True)
+        self.tbl_stats.setMinimumHeight(180)
+        ts_lay.addWidget(self.tbl_stats, 1)
+
+        stats_scroll.setWidget(stats_inner)
+        ts_outer.addWidget(stats_scroll)
+        self._recalc_fuel_and_co2()
+
+        self.tabs.addTab(tab_stats, "📊 통계 요약")
+
+        # 탭 3: 실행 로그
+        tab_log = QWidget()
+        tl_lay = QVBoxLayout(tab_log)
+        tl_lay.setContentsMargins(8, 8, 8, 8)
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setFont(QFont("Consolas", 9))
+        self.log_view.setStyleSheet("background-color: #0F172A; color: #E2E8F0; border-radius: 6px; padding: 6px;")
+        tl_lay.addWidget(self.log_view)
+
+        self.tabs.addTab(tab_log, "📝 실행 로그")
+
+        splitter.addWidget(self.tabs)
+        splitter.setSizes([430, 720])
+
+        # 하단 진행률 바 & 상태 메시지
+        prog_row = QHBoxLayout()
+        self.pbar = QProgressBar()
+        self.pbar.setRange(0, 100)
+        self.pbar.setValue(0)
+        self.pbar.setFixedWidth(240)
+        prog_row.addWidget(self.pbar)
+
+        self.lbl_status = QLabel("준비 완료 — BLF 또는 CSV 파일을 선택하거나 끌어다 놓아 주세요.")
+        self.lbl_status.setStyleSheet("color: #1E3A5F; font-weight: 600;")
+        prog_row.addWidget(self.lbl_status, 1)
+        b_lay.addLayout(prog_row)
+
+        # 작업 중 잠금 대상 위젯
+        self._lockable_widgets = [
+            self.ed_blf, self.btn_browse_blf,
+            self.ed_dbc, self.btn_browse_dbc,
+            self.rb_100ms, self.rb_500ms, self.rb_1s, self.rb_raw,
+            self.btn_run_csv,
+            self.ed_csv, self.btn_browse_csv,
+            self.ed_search, self.btn_sel_core, self.btn_sel_all, self.btn_sel_none, self.btn_edit_name,
+            self.list_signals,
+            self.rb_agg_1s, self.rb_agg_raw,
+            self.chk_dual, self.cb_dual_1, self.cb_dual_2, self.chk_summary,
+            self.btn_run_excel,
+        ]
+
+    # ---------- 창 전체 드래그 앤 드롭 지원 ----------
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.drop_zone._set_highlight(True)
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.drop_zone._set_highlight(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent):
+        self.drop_zone._set_highlight(False)
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self._handle_dropped_paths(paths)
+            event.acceptProposedAction()
+
+    # ---------- 자동 사라짐 메시지 창 (Toast) ----------
+    def _init_toast_overlay(self):
+        self._toast_label = QLabel(self)
+        self._toast_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._toast_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._toast_label.setStyleSheet(
+            "QLabel {"
+            "  background-color: rgba(28, 37, 65, 240);"
+            "  color: #FFFFFF;"
+            "  border: 1.5px solid #60A5FA;"
+            "  border-radius: 10px;"
+            "  padding: 14px 28px;"
+            "  font-size: 11pt;"
+            "  font-weight: bold;"
+            "}"
+        )
+        self._toast_label.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self._toast_label.hide)
+
+    def _reposition_toast(self):
+        if hasattr(self, "_toast_label") and self._toast_label.isVisible():
+            self._toast_label.adjustSize()
+            x = max(12, (self.width() - self._toast_label.width()) // 2)
+            y = max(70, (self.height() - self._toast_label.height()) // 2)
+            self._toast_label.move(x, y)
+
+    def show_toast(self, message: str, duration_ms: int = 3000):
+        """지정 시간(기본 3초) 후 자동으로 사라지는 메시지 창을 표시합니다."""
+        self._toast_label.setText(f"✔  {message}")
+        self._toast_label.adjustSize()
+        self._toast_label.show()
+        self._toast_label.raise_()
+        self._reposition_toast()
+        self._toast_timer.start(duration_ms)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reposition_toast()
+
+    # ---------- 유틸 ----------
+    def log(self, text: str):
+        self.log_view.appendPlainText(text)
+        sb = self.log_view.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def set_status(self, text: str, pct: int | None = None):
+        self.lbl_status.setText(text)
+        if pct is not None:
+            self.pbar.setValue(max(0, min(100, pct)))
+
+    def set_busy(self, busy: bool):
+        for w in self._lockable_widgets:
+            w.setEnabled(not busy)
+        if not busy:
+            self._toggle_dual_combos(self.chk_dual.isChecked())
+            self.btn_open_xlsx.setEnabled(bool(self.xlsx_path and os.path.isfile(self.xlsx_path)))
+
+    def _toggle_dual_combos(self, enabled: bool):
+        self.cb_dual_1.setEnabled(enabled)
+        self.cb_dual_2.setEnabled(enabled)
+
+    # ---------- 파일 탐색 및 자동 감지 ----------
+    def _auto_detect_initial_files(self):
+        if len(sys.argv) > 1 and os.path.exists(sys.argv[1]):
+            self._handle_dropped_paths([os.path.abspath(sys.argv[1])])
+            return
+
+        blfs = sorted(glob.glob(os.path.join(self.script_dir, "*.blf")))
+        if blfs:
+            self._set_blf(os.path.abspath(blfs[0]))
+        else:
+            for d in [os.path.join(self.script_dir, "DBC"), self.script_dir]:
+                if os.path.isdir(d) and glob.glob(os.path.join(d, "*.dbc")):
+                    self.ed_dbc.setText(os.path.abspath(d))
+                    break
+            csvs = sorted(glob.glob(os.path.join(self.script_dir, "*.csv")))
+            if csvs:
+                self._set_csv(os.path.abspath(csvs[0]), load_cols=True)
+
+    def _handle_dropped_paths(self, paths: list[str]):
+        handled = False
+        for p in paths:
+            ap = os.path.abspath(p)
+            if os.path.isfile(ap) and ap.lower().endswith(".blf"):
+                self._set_blf(ap)
+                self.log(f"[드래그 입력] BLF: {ap}")
+                self.set_status("BLF 파일이 입력되었습니다. [① BLF → CSV 변환 실행] 버튼을 눌러주세요.", 0)
+                handled = True
+            elif os.path.isfile(ap) and ap.lower().endswith(".csv"):
+                self._set_csv(ap, load_cols=True)
+                self.log(f"[드래그 입력] CSV: {ap}")
+                self.set_status("CSV 파일이 로드되었습니다. 원하는 차량 데이터를 선택하고 [② 엑셀 생성 + 그래프 그리기]를 눌러주세요.", 0)
+                handled = True
+            elif os.path.isdir(ap):
+                self.ed_dbc.setText(ap)
+                cnt = len(glob.glob(os.path.join(ap, "*.dbc")))
+                self.log(f"[드래그 입력] DBC 폴더: {ap} (.dbc {cnt}개)")
+                if self.list_signals.count() > 0:
+                    self._ensure_dbc_units_loaded()
+                    self._refresh_list_labels()
+                handled = True
+
+        if not handled:
+            QMessageBox.warning(self, "파일 형식 확인", ".blf 파일, .csv 파일 또는 DBC 폴더를 끌어다 놓아 주세요.")
+
+    def _set_blf(self, blf_path: str):
+        self.ed_blf.setText(blf_path)
+        blf_dir = os.path.dirname(blf_path)
+        stem = os.path.splitext(os.path.basename(blf_path))[0]
+        csv_path = os.path.join(blf_dir, f"{stem}.csv")
+        self.ed_csv.setText(csv_path)
+        self.xlsx_path = os.path.join(blf_dir, f"{stem}.xlsx")
+        self.btn_open_xlsx.setEnabled(os.path.isfile(self.xlsx_path))
+
+        # 인근 DBC 폴더 자동 탐색
+        for cand in [
+            os.path.join(blf_dir, "DBC"),
+            os.path.join(os.path.dirname(blf_dir), "DBC"),
+            blf_dir,
+            os.path.join(self.script_dir, "DBC"),
+            self.script_dir,
+        ]:
+            if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
+                self.ed_dbc.setText(os.path.abspath(cand))
+                break
+
+        # 동일 이름의 CSV가 이미 존재하면 컬럼 자동 로드
+        if os.path.isfile(csv_path):
+            self._load_csv_columns(csv_path)
+
+    def _set_csv(self, csv_path: str, load_cols: bool = True):
+        self.ed_csv.setText(csv_path)
+        self.xlsx_path = os.path.splitext(csv_path)[0] + ".xlsx"
+        self.btn_open_xlsx.setEnabled(os.path.isfile(self.xlsx_path))
+        if load_cols and os.path.isfile(csv_path):
+            self._load_csv_columns(csv_path)
+
+    def _browse_blf(self):
+        p, _ = QFileDialog.getOpenFileName(self, "BLF 파일 선택", self.script_dir, "CAN BLF 파일 (*.blf);;모든 파일 (*.*)")
+        if p:
+            self._set_blf(os.path.abspath(p))
+            self.log(f"[파일 선택] BLF: {os.path.abspath(p)}")
+            self.set_status("BLF 파일이 선택되었습니다. [① BLF → CSV 변환 실행] 버튼을 눌러주세요.", 0)
+
+    def _browse_dbc_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "DBC 파일이 들어있는 폴더 선택", self.ed_dbc.text() or self.script_dir)
+        if d:
+            ad = os.path.abspath(d)
+            self.ed_dbc.setText(ad)
+            cnt = len(glob.glob(os.path.join(ad, "*.dbc")))
+            self.log(f"[폴더 선택] DBC 폴더: {ad} (.dbc {cnt}개)")
+            if self.list_signals.count() > 0:
+                self._ensure_dbc_units_loaded()
+                self._refresh_list_labels()
+
+    def _browse_csv(self):
+        start_dir = os.path.dirname(self.ed_csv.text()) if self.ed_csv.text() else self.script_dir
+        p, _ = QFileDialog.getOpenFileName(self, "CSV 파일 선택", start_dir, "CSV 파일 (*.csv);;모든 파일 (*.*)")
+        if p:
+            ap = os.path.abspath(p)
+            self._set_csv(ap, load_cols=True)
+            self.log(f"[파일 선택] CSV: {ap}")
+
+    def _open_output_folder(self):
+        target = self.xlsx_path or self.ed_csv.text().strip() or self.ed_blf.text().strip() or self.script_dir
+        folder = target if os.path.isdir(target) else os.path.dirname(target)
+        if folder and os.path.isdir(folder):
+            open_path_in_os(folder)
+        else:
+            QMessageBox.information(self, "안내", "열 수 있는 결과 폴더가 아직 지정되지 않았습니다.")
+
+    def _open_excel_file(self):
+        if self.xlsx_path and os.path.isfile(self.xlsx_path):
+            open_path_in_os(self.xlsx_path)
+        else:
+            QMessageBox.warning(self, "파일 없음", "생성된 엑셀(.xlsx) 파일을 찾을 수 없습니다.")
+
+    # ---------- 한글 시그널명 관리 및 DBC 단위 로드 ----------
+    def _load_custom_names(self) -> dict[str, str]:
+        try:
+            if os.path.isfile(self.custom_names_path):
+                with open(self.custom_names_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return {str(k): str(v).strip() for k, v in data.items() if str(v).strip()}
+        except Exception:
+            pass
+        return {}
+
+    def _save_custom_names(self):
+        try:
+            with open(self.custom_names_path, "w", encoding="utf-8") as f:
+                json.dump(self.custom_names, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            self.log(f"  [경고] 한글명 설정 저장 실패: {e}")
+
+    def _ensure_dbc_units_loaded(self):
+        dbc_dir = self.ed_dbc.text().strip()
+        if not HAS_CAN_LIBS or not dbc_dir or not os.path.isdir(dbc_dir):
+            return
+        if self._dbc_units_dir == dbc_dir and self.dbc_units:
+            return
+        units: dict[str, str] = {}
+        for dpath in sorted(glob.glob(os.path.join(dbc_dir, "*.dbc"))):
+            try:
+                db = cantools.database.load_file(dpath, strict=False)
+                for m in db.messages:
+                    if m.name == "VECTOR__INDEPENDENT_SIG_MSG":
+                        continue
+                    for s in m.signals:
+                        if s.unit and s.name not in units:
+                            units[s.name] = str(s.unit).strip()
+            except Exception:
+                continue
+        self.dbc_units = units
+        self._dbc_units_dir = dbc_dir
+
+    def _get_korean_display_name(self, raw_col: str) -> str:
+        """엑셀/그래프 출력에 사용할 간략한 한글 이름을 반환합니다."""
+        if raw_col in self.custom_names and self.custom_names[raw_col]:
+            return self.custom_names[raw_col]
+        return auto_korean_signal_name(raw_col, self.dbc_units.get(raw_col, ""))
+
+    def _format_list_label(self, raw_col: str) -> str:
+        """GUI 선택 목록 표시용: '한글명  (원본영문명)' 형식."""
+        ko = self._get_korean_display_name(raw_col)
+        if ko and ko != raw_col:
+            return f"{ko}  ({raw_col})"
+        return raw_col
+
+    def _refresh_list_labels(self):
+        self._updating_list = True
+        for i in range(self.list_signals.count()):
+            item = self.list_signals.item(i)
+            raw = str(item.data(Qt.ItemDataRole.UserRole))
+            item.setText(self._format_list_label(raw))
+        self._updating_list = False
+        self._filter_signal_list(self.ed_search.text())
+        self._update_selection_summary_and_combos()
+
+    def _edit_current_signal_name(self):
+        item = self.list_signals.currentItem()
+        if item is None:
+            QMessageBox.information(self, "항목 선택", "한글 이름을 수정할 항목을 목록에서 먼저 클릭해 주세요.")
+            return
+        self._edit_signal_item_name(item)
+
+    def _edit_signal_item_name(self, item: QListWidgetItem):
+        raw = str(item.data(Qt.ItemDataRole.UserRole))
+        cur_ko = self._get_korean_display_name(raw)
+        new_ko, ok = QInputDialog.getText(
+            self,
+            "한글 데이터 이름 수정",
+            f"원본 CSV 항목명: {raw}\n\n엑셀 및 그래프에 표시할 간략한 한글 이름을 입력하세요.\n(비워두면 자동 한글명으로 복원됩니다)",
+            text=cur_ko,
+        )
+        if not ok:
+            return
+        new_ko = new_ko.strip()
+        if new_ko:
+            self.custom_names[raw] = new_ko
+        else:
+            self.custom_names.pop(raw, None)
+        self._save_custom_names()
+        self._updating_list = True
+        item.setText(self._format_list_label(raw))
+        self._updating_list = False
+        self._update_selection_summary_and_combos()
+        self.log(f"  [한글명 설정] {raw} → {self._get_korean_display_name(raw)}")
+
+    # ---------- CSV 컬럼 로딩 및 시그널 선택 UI ----------
+    def _load_csv_columns(self, csv_path: str):
+        try:
+            header_cols = list(read_csv_flexible(csv_path, nrows=0).columns)
+        except Exception as e:
+            self.log(f"  [경고] CSV 헤더 읽기 실패: {e}")
+            return
+
+        if not header_cols:
+            return
+
+        self._ensure_dbc_units_loaded()
+        self.time_col = detect_time_column(header_cols) or header_cols[0]
+        self.csv_columns = [c for c in header_cols if c != self.time_col]
+
+        self._updating_list = True
+        self.list_signals.clear()
+
+        has_known_core = any(c in self.csv_columns for c in DEFAULT_CORE_SIGNALS)
+        for idx, col in enumerate(self.csv_columns):
+            label = self._format_list_label(col)
+            item = QListWidgetItem(label)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setData(Qt.ItemDataRole.UserRole, col)
+
+            if has_known_core:
+                checked = col in DEFAULT_CORE_SIGNALS
+            else:
+                checked = idx < 4
+            item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self.list_signals.addItem(item)
+
+        self._updating_list = False
+        self._filter_signal_list(self.ed_search.text())
+        self._update_selection_summary_and_combos()
+        self.log(f"  - CSV 항목 로드 완료: 시간='{self.time_col}', 차량 데이터 {len(self.csv_columns)}개")
+
+    def _filter_signal_list(self, query: str):
+        q = query.strip().lower()
+        for i in range(self.list_signals.count()):
+            item = self.list_signals.item(i)
+            raw = str(item.data(Qt.ItemDataRole.UserRole) or "").lower()
+            txt = item.text().lower()
+            visible = (not q) or (q in raw) or (q in txt)
+            item.setHidden(not visible)
+
+    def _select_core_signals(self):
+        if self.list_signals.count() == 0:
+            return
+        self._updating_list = True
+        matched = 0
+        for i in range(self.list_signals.count()):
+            item = self.list_signals.item(i)
+            raw = item.data(Qt.ItemDataRole.UserRole)
+            is_core = raw in DEFAULT_CORE_SIGNALS or raw == "Vf_CANin_MotSpeed"
+            if is_core:
+                matched += 1
+            item.setCheckState(Qt.CheckState.Checked if is_core else Qt.CheckState.Unchecked)
+        if matched == 0:
+            for i in range(min(4, self.list_signals.count())):
+                self.list_signals.item(i).setCheckState(Qt.CheckState.Checked)
+        self._updating_list = False
+        self._update_selection_summary_and_combos()
+
+    def _set_visible_checked(self, checked: bool):
+        self._updating_list = True
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self.list_signals.count()):
+            item = self.list_signals.item(i)
+            if not item.isHidden():
+                item.setCheckState(state)
+        self._updating_list = False
+        self._update_selection_summary_and_combos()
+
+    def _set_all_checked(self, checked: bool):
+        self._updating_list = True
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self.list_signals.count()):
+            self.list_signals.item(i).setCheckState(state)
+        self._updating_list = False
+        self._update_selection_summary_and_combos()
+
+    def _on_signal_item_changed(self, _item: QListWidgetItem):
+        if not self._updating_list:
+            self._update_selection_summary_and_combos()
+
+    def _get_selected_signals(self) -> list[str]:
+        selected = []
+        for i in range(self.list_signals.count()):
+            item = self.list_signals.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                selected.append(str(item.data(Qt.ItemDataRole.UserRole)))
+        return selected
+
+    def _update_selection_summary_and_combos(self):
+        selected = self._get_selected_signals()
+        self.lbl_sel_count.setText(f"선택: {len(selected)} / {self.list_signals.count()}개")
+
+        prev1 = self.cb_dual_1.currentData()
+        prev2 = self.cb_dual_2.currentData()
+
+        self.cb_dual_1.blockSignals(True)
+        self.cb_dual_2.blockSignals(True)
+        self.cb_dual_1.clear()
+        self.cb_dual_2.clear()
+
+        for raw in selected:
+            disp = self._get_korean_display_name(raw)
+            self.cb_dual_1.addItem(disp, raw)
+            self.cb_dual_2.addItem(disp, raw)
+
+        # 기본 2중 축 조합 선택 (이전 선택 유지 -> 엔진RPM & 연료소모율 -> 처음 2개)
+        if prev1 in selected:
+            self.cb_dual_1.setCurrentIndex(selected.index(prev1))
+        elif "EngSpeed" in selected:
+            self.cb_dual_1.setCurrentIndex(selected.index("EngSpeed"))
+        elif len(selected) >= 1:
+            self.cb_dual_1.setCurrentIndex(0)
+
+        if prev2 in selected and prev2 != self.cb_dual_1.currentData():
+            self.cb_dual_2.setCurrentIndex(selected.index(prev2))
+        elif "EngFuelRate" in selected and self.cb_dual_1.currentData() != "EngFuelRate":
+            self.cb_dual_2.setCurrentIndex(selected.index("EngFuelRate"))
+        elif len(selected) >= 2:
+            alt_idx = 1 if self.cb_dual_1.currentIndex() == 0 else 0
+            self.cb_dual_2.setCurrentIndex(alt_idx)
+
+        self.cb_dual_1.blockSignals(False)
+        self.cb_dual_2.blockSignals(False)
+
+    # ---------- ① BLF -> CSV 실행 ----------
+    def _run_step1_csv(self):
+        if self._worker and self._worker.isRunning():
+            return
+        blf_path = self.ed_blf.text().strip()
+        dbc_dir = self.ed_dbc.text().strip()
+
+        if not blf_path or not os.path.isfile(blf_path):
+            QMessageBox.warning(self, "파일 확인", "변환할 .blf 파일을 먼저 선택해 주세요.")
+            return
+        if not dbc_dir or not os.path.isdir(dbc_dir):
+            QMessageBox.warning(self, "폴더 확인", ".dbc 파일이 들어있는 폴더를 선택해 주세요.")
+            return
+
+        dbc_paths = sorted(glob.glob(os.path.join(dbc_dir, "*.dbc")))
+        if not dbc_paths:
+            QMessageBox.warning(self, "DBC 없음", f"선택한 폴더에 .dbc 파일이 없습니다:\n{dbc_dir}")
+            return
+
+        if self.rb_100ms.isChecked():
+            r_mode = "0.1"
+        elif self.rb_500ms.isChecked():
+            r_mode = "0.5"
+        elif self.rb_1s.isChecked():
+            r_mode = "1.0"
+        else:
+            r_mode = "raw"
+
+        self.tabs.setCurrentIndex(2)  # 실행 로그 탭 표시
+        self.set_busy(True)
+        self._worker = BLFToCSVWorker(blf_path, dbc_paths, r_mode)
+        self._worker.progress.connect(self.set_status)
+        self._worker.log_msg.connect(self.log)
+        self._worker.finished_ok.connect(self._on_step1_done)
+        self._worker.failed.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_step1_done(self, out_csv: str, rows: int, cols: int, out_mb: float, err_cnt: int):
+        self.set_busy(False)
+        self._set_csv(out_csv, load_cols=True)
+        self.show_toast("CSV 파일로 변환 완료", 3000)
+
+    # ---------- ② CSV -> 선택 항목 엑셀 생성 + 그래프 그리기 ----------
+    def _run_step2_excel_and_chart(self):
+        if self._worker and self._worker.isRunning():
+            return
+        csv_path = self.ed_csv.text().strip()
+        if not csv_path or not os.path.isfile(csv_path):
+            QMessageBox.warning(self, "CSV 확인", "먼저 ① BLF → CSV 변환을 실행하거나 기존 CSV 파일을 열어 주세요.")
+            return
+
+        selected = self._get_selected_signals()
+        if not selected:
+            QMessageBox.warning(self, "항목 선택 확인", "엑셀과 그래프로 만들 차량 데이터를 1개 이상 선택해 주세요.")
+            return
+
+        agg_mode = "1s" if self.rb_agg_1s.isChecked() else "raw"
+        dual_pair = None
+        if self.chk_dual.isChecked() and len(selected) >= 2:
+            d1 = self.cb_dual_1.currentData()
+            d2 = self.cb_dual_2.currentData()
+            if d1 and d2 and d1 != d2:
+                dual_pair = (str(d1), str(d2))
+
+        self._ensure_dbc_units_loaded()
+        display_name_map = {col: self._get_korean_display_name(col) for col in selected}
+
+        self.set_busy(True)
+        self._worker = CSVToExcelChartWorker(
+            csv_path=csv_path,
+            time_col=self.time_col,
+            selected_cols=selected,
+            agg_mode=agg_mode,
+            dual_axis_pair=dual_pair,
+            include_summary=self.chk_summary.isChecked(),
+            display_name_map=display_name_map,
+            dbc_units=self.dbc_units,
+        )
+        self._worker.progress.connect(self.set_status)
+        self._worker.log_msg.connect(self.log)
+        self._worker.finished_ok.connect(self._on_step2_done)
+        self._worker.failed.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_step2_done(self, result: dict):
+        self.xlsx_path = result["xlsx_path"]
+        self.set_busy(False)
+        self._render_in_app_charts(result)
+        self._populate_stats_table(result)
+        self.tabs.setCurrentIndex(0)  # 그래프 미리보기 탭 자동 전환
+        self.show_toast("엑셀 그래프 생성 완료", 3000)
+
+    def _on_worker_error(self, err_msg: str):
+        self.set_busy(False)
+        self.log(f"  [오류] {err_msg}")
+        self.set_status(f"오류 발생: {err_msg}", 0)
+        QMessageBox.critical(self, "오류 발생", err_msg)
+
+    # ---------- 앱 내 그래프 & 통계 렌더링 ----------
+    def _draw_empty_chart_placeholder(self):
+        self.figure.clear()
+        ax = self.figure.add_subplot(111)
+        ax.set_axis_off()
+        ax.text(
+            0.5,
+            0.5,
+            "좌측에서 차량 데이터를 선택하고\n[② 엑셀 생성 + 그래프 그리기]를 클릭하면\n이곳에 시계열 그래프가 표시됩니다.",
+            ha="center",
+            va="center",
+            fontsize=11,
+            color="#64748B",
+        )
+        self.canvas.setMinimumHeight(380)
+        self.canvas.draw()
+
+    def _render_in_app_charts(self, result: dict):
+        summary: pd.DataFrame = result["summary_df"]
+        time_label: str = result["time_label"]
+        col_meta = result["col_meta"]
+        dual_labels = result["dual_labels"]
+
+        n_plots = len(col_meta) + (1 if dual_labels else 0)
+        # 개별 그래프 높이 80% 증대 (2.9 -> 5.22 in) + 다음 그래프와의 간격 2배 증대
+        per_plot_h = 2.9 * 1.8
+        gap_h = 0.65
+        fig_height_in = max(per_plot_h, n_plots * per_plot_h + max(0, n_plots - 1) * gap_h)
+
+        self.figure.clear()
+        self.figure.set_size_inches(8.5, fig_height_in, forward=True)
+        self.canvas.setMinimumHeight(int(fig_height_in * 96))
+
+        x = summary[time_label].values
+        axes = self.figure.subplots(n_plots, 1, squeeze=False)
+
+        for idx, (_, disp, _, _, color_hex) in enumerate(col_meta):
+            ax = axes[idx][0]
+            y = summary[disp].values
+            ax.plot(x, y, color=f"#{color_hex}", linewidth=1.4)
+            ax.set_title(disp, fontsize=11, fontweight="bold", color="#0F172A", loc="left", pad=8)
+            ax.set_ylabel(disp, fontsize=9.5)
+            ax.set_xlabel(time_label, fontsize=9)
+            ax.grid(True, linestyle="--", alpha=0.35)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+
+        if dual_labels:
+            disp1, disp2, color1, color2 = dual_labels
+            ax1 = axes[n_plots - 1][0]
+            ax2 = ax1.twinx()
+
+            l1, = ax1.plot(x, summary[disp1].values, color=f"#{color1}", linewidth=1.4, label=disp1)
+            l2, = ax2.plot(x, summary[disp2].values, color=f"#{color2}", linewidth=1.4, alpha=0.85, label=disp2)
+
+            ax1.set_title(f"{disp1} vs {disp2} (2중 축)", fontsize=11, fontweight="bold", color="#0F172A", loc="left", pad=8)
+            ax1.set_xlabel(time_label, fontsize=9)
+            ax1.set_ylabel(disp1, fontsize=9.5, color=f"#{color1}")
+            ax2.set_ylabel(disp2, fontsize=9.5, color=f"#{color2}")
+            ax1.tick_params(axis="y", labelcolor=f"#{color1}")
+            ax2.tick_params(axis="y", labelcolor=f"#{color2}")
+            ax1.grid(True, linestyle="--", alpha=0.35)
+            ax1.spines["top"].set_visible(False)
+            ax2.spines["top"].set_visible(False)
+            ax1.legend([l1, l2], [disp1, disp2], loc="upper right", fontsize=8.5, frameon=True)
+
+        self.figure.tight_layout(pad=2.0, h_pad=3.2)
+        self.canvas.draw()
+
+    def _populate_stats_table(self, result: dict):
+        stats_rows = result["stats_rows"]
+        idle_summary = result["idle_summary"]
+        total_span_s = result["total_span_s"]
+        self.last_fuel_metrics = result.get("fuel_metrics")
+
+        if idle_summary:
+            self.lbl_idle_banner.setText(
+                f"총 측정 구간: {total_span_s:,.1f}초 ({total_span_s / 60:.1f}분)\n{idle_summary}"
+            )
+        else:
+            self.lbl_idle_banner.setText(
+                f"총 측정 구간: {total_span_s:,.1f}초 ({total_span_s / 60:.1f}분) | 선택 항목 {len(stats_rows)}개 요약 완료"
+            )
+
+        self.tbl_stats.setRowCount(len(stats_rows))
+        for r, st in enumerate(stats_rows):
+            vals = [
+                st["name"],
+                f"{st['min']:.2f}",
+                f"{st['mean']:.2f}",
+                f"{st['max']:.2f}",
+                f"{st['std']:.2f}",
+                st["unit"],
+            ]
+            for c, txt in enumerate(vals):
+                item = QTableWidgetItem(txt)
+                if c == 0:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                elif c == 5:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if c in (2, 3):
+                    item.setForeground(QColor("#1D4ED8"))
+                self.tbl_stats.setItem(r, c, item)
+        self.tbl_stats.setMinimumHeight(min(320, max(150, 34 + len(stats_rows) * 29)))
+
+        # 데이터 특성에 맞춰 기준 연료소모율 및 최적 절감 산정 기준 자동 설정
+        m = self.last_fuel_metrics or {}
+        if m.get("has_fuel") and m.get("total_dt", 0) > 0:
+            avg_lh = float(m["fuel_l"]) / (float(m["total_dt"]) / 3600.0)
+            self.lbl_est_fuel_rate.setText("기준 연료소모율(실측):")
+            self.sp_est_fuel_rate.blockSignals(True)
+            self.sp_est_fuel_rate.setValue(max(0.1, round(avg_lh, 2)))
+            self.sp_est_fuel_rate.blockSignals(False)
+            self.sp_est_fuel_rate.setEnabled(False)
+        else:
+            self.lbl_est_fuel_rate.setText("기준 연료소모율(추정):")
+            self.sp_est_fuel_rate.setEnabled(True)
+
+        # 현재 선택된 모드가 데이터와 맞지 않으면 가용한 최적 모드로 자동 전환
+        cur_mode = self.cb_saving_mode.currentData()
+        target_mode = cur_mode
+        if cur_mode == "idle" and not m.get("has_idle"):
+            if m.get("has_motor"):
+                target_mode = "motor"
+            else:
+                target_mode = "pct"
+        elif cur_mode == "motor" and not m.get("has_motor"):
+            target_mode = "idle" if m.get("has_idle") else "pct"
+
+        if target_mode != cur_mode:
+            idx = self.cb_saving_mode.findData(target_mode)
+            if idx >= 0:
+                self.cb_saving_mode.setCurrentIndex(idx)
+                return
+
+        self._recalc_fuel_and_co2()
+
+    # ---------- 연료비 절감 & CO2 감축량 계산 로직 ----------
+    def _on_fuel_type_changed(self, _idx: int):
+        data = self.cb_fuel_type.currentData()
+        if not data:
+            return
+        ftype, default_price, default_co2 = data
+        if ftype != "custom":
+            self.sp_fuel_price.blockSignals(True)
+            self.sp_co2_factor.blockSignals(True)
+            self.sp_fuel_price.setValue(default_price)
+            self.sp_co2_factor.setValue(default_co2)
+            self.sp_fuel_price.blockSignals(False)
+            self.sp_co2_factor.blockSignals(False)
+        self._recalc_fuel_and_co2()
+
+    def _on_saving_mode_changed(self, _idx: int):
+        mode = self.cb_saving_mode.currentData()
+        self.sp_saving_param.blockSignals(True)
+        if mode == "idle":
+            self.lbl_saving_param.setText("공회전 절감 비율:")
+            self.sp_saving_param.setRange(0.0, 100.0)
+            self.sp_saving_param.setDecimals(1)
+            self.sp_saving_param.setSingleStep(5.0)
+            self.sp_saving_param.setValue(100.0)
+            self.sp_saving_param.setSuffix(" %")
+        elif mode == "motor":
+            self.lbl_saving_param.setText("전기구동 대체 비율:")
+            self.sp_saving_param.setRange(0.0, 100.0)
+            self.sp_saving_param.setDecimals(1)
+            self.sp_saving_param.setSingleStep(5.0)
+            self.sp_saving_param.setValue(100.0)
+            self.sp_saving_param.setSuffix(" %")
+        elif mode == "pct":
+            self.lbl_saving_param.setText("목표 연료 절감률:")
+            self.sp_saving_param.setRange(0.0, 100.0)
+            self.sp_saving_param.setDecimals(1)
+            self.sp_saving_param.setSingleStep(1.0)
+            self.sp_saving_param.setValue(15.0)
+            self.sp_saving_param.setSuffix(" %")
+        else:
+            self.lbl_saving_param.setText("기존 기준 연비:")
+            self.sp_saving_param.setRange(0.5, 50.0)
+            self.sp_saving_param.setDecimals(2)
+            self.sp_saving_param.setSingleStep(0.5)
+            self.sp_saving_param.setValue(4.0)
+            self.sp_saving_param.setSuffix(" km/L")
+        self.sp_saving_param.blockSignals(False)
+        self._recalc_fuel_and_co2()
+
+    def _compute_eco_numbers(self) -> dict | None:
+        m = self.last_fuel_metrics
+        if not m or m.get("total_dt", 0) <= 0:
+            return None
+
+        price = float(self.sp_fuel_price.value())
+        co2_factor = float(self.sp_co2_factor.value())
+        daily_hrs = float(self.sp_daily_hours.value())
+        annual_days = int(self.sp_annual_days.value())
+        mode = self.cb_saving_mode.currentData()
+        param = float(self.sp_saving_param.value())
+        est_rate_lh = float(self.sp_est_fuel_rate.value())
+
+        total_dt = float(m["total_dt"])
+        dist_km = float(m["dist_km"])
+        is_measured_fuel = bool(m.get("has_fuel"))
+        if is_measured_fuel:
+            fuel_l = float(m["fuel_l"])
+            idle_fuel = float(m["idle_fuel"])
+            fuel_source_note = f"실측({m.get('fuel_col') or 'EngFuelRate'})"
+        else:
+            fuel_l = est_rate_lh * (total_dt / 3600.0)
+            idle_fuel = est_rate_lh * (float(m.get("idle_sec", 0.0)) / 3600.0)
+            fuel_source_note = f"추정 기준 {est_rate_lh:.2f} L/h"
+
+        annual_mult = (daily_hrs * 3600.0 / total_dt) * annual_days
+
+        avg_lh = fuel_l / (total_dt / 3600.0)
+        fuel_cost = fuel_l * price
+        co2_kg = fuel_l * co2_factor
+
+        # 절감 연료량 산정
+        if mode == "idle":
+            if m.get("has_idle") or (m.get("idle_sec", 0.0) > 0):
+                saved_fuel_l = idle_fuel * (param / 100.0)
+                note = f"공회전 연료({idle_fuel:.2f} L)의 {param:.1f}% 절감"
+            else:
+                saved_fuel_l = 0.0
+                note = "차량속도·엔진RPM 포함 시 공회전 자동 산정"
+        elif mode == "motor":
+            if m.get("has_motor"):
+                motor_pct = float(m.get("motor_pct", 0.0))
+                motor_sec = float(m.get("motor_sec", 0.0))
+                saved_fuel_l = fuel_l * (motor_pct / 100.0) * (param / 100.0)
+                note = f"모터 구동 {motor_pct:.1f}%({motor_sec:,.0f}초) × {param:.0f}% 대체"
+            else:
+                saved_fuel_l = 0.0
+                note = "모터속도 시그널 포함 시 자동 산정"
+        elif mode == "pct":
+            saved_fuel_l = fuel_l * (param / 100.0)
+            note = f"총 연료의 {param:.1f}% 절감 적용"
+        else:
+            if m.get("has_speed") and dist_km > 0 and param > 0:
+                baseline_fuel = dist_km / param
+                saved_fuel_l = max(0.0, baseline_fuel - fuel_l)
+                cur_fe = dist_km / fuel_l if fuel_l > 0 else 0.0
+                note = f"기준 {param:.2f} → 실측 {cur_fe:.2f} km/L 비교"
+            else:
+                saved_fuel_l = 0.0
+                note = "차량속도(주행거리) 포함 시 연비 비교 가능"
+
+        saving_rate_pct = (saved_fuel_l / fuel_l * 100.0) if fuel_l > 0 else 0.0
+        saved_cost = saved_fuel_l * price
+        saved_co2_kg = saved_fuel_l * co2_factor
+
+        annual_fuel_l = fuel_l * annual_mult
+        annual_cost = fuel_cost * annual_mult
+        annual_co2_kg = co2_kg * annual_mult
+
+        annual_saved_fuel_l = saved_fuel_l * annual_mult
+        annual_saved_cost = saved_cost * annual_mult
+        annual_saved_co2_kg = saved_co2_kg * annual_mult
+        pine_trees = annual_saved_co2_kg / 6.6
+
+        return {
+            "price": price,
+            "co2_factor": co2_factor,
+            "daily_hrs": daily_hrs,
+            "annual_days": annual_days,
+            "mode": mode,
+            "param": param,
+            "total_dt": total_dt,
+            "annual_mult": annual_mult,
+            "avg_lh": avg_lh,
+            "fuel_l": fuel_l,
+            "fuel_cost": fuel_cost,
+            "co2_kg": co2_kg,
+            "saved_fuel_l": saved_fuel_l,
+            "saving_rate_pct": saving_rate_pct,
+            "saved_cost": saved_cost,
+            "saved_co2_kg": saved_co2_kg,
+            "annual_fuel_l": annual_fuel_l,
+            "annual_cost": annual_cost,
+            "annual_co2_kg": annual_co2_kg,
+            "annual_saved_fuel_l": annual_saved_fuel_l,
+            "annual_saved_cost": annual_saved_cost,
+            "annual_saved_co2_kg": annual_saved_co2_kg,
+            "pine_trees": pine_trees,
+            "note": note,
+            "is_measured_fuel": is_measured_fuel,
+            "fuel_source_note": fuel_source_note,
+        }
+
+    def _recalc_fuel_and_co2(self):
+        eco = self._compute_eco_numbers()
+        if eco is None:
+            self.btn_export_eco_xlsx.setEnabled(False)
+            placeholder_rows = [
+                ("누적 연료 소비량", "-", "-", "[② 엑셀 생성 + 그래프 그리기] 실행 후 자동 계산"),
+                ("총 연료비", "-", "-", "연료량 × 연료 단가"),
+                ("총 CO₂ 배출량", "-", "-", "연료량 × CO₂ 배출계수"),
+                ("절감 연료량", "-", "-", "공회전 / 전기구동 / 절감률 / 기준연비 기준"),
+                ("연료비 절감액", "-", "-", "절감 연료량 × 연료 단가"),
+                ("CO₂ 감축량", "-", "-", "절감 연료량 × CO₂ 배출계수 (소나무 환산)"),
+            ]
+            self.tbl_eco.setRowCount(len(placeholder_rows))
+            for r, row_vals in enumerate(placeholder_rows):
+                for c, txt in enumerate(row_vals):
+                    it = QTableWidgetItem(txt)
+                    it.setTextAlignment(
+                        (Qt.AlignmentFlag.AlignLeft if c in (0, 3) else Qt.AlignmentFlag.AlignCenter)
+                        | Qt.AlignmentFlag.AlignVCenter
+                    )
+                    it.setForeground(QColor("#64748B"))
+                    self.tbl_eco.setItem(r, c, it)
+            return
+
+        self.btn_export_eco_xlsx.setEnabled(bool(self.xlsx_path and os.path.isfile(self.xlsx_path)))
+        rows_data = [
+            (
+                "누적 연료 소비량",
+                f"{eco['fuel_l']:,.2f} L",
+                f"{eco['annual_fuel_l']:,.1f} L/년",
+                f"평균 {eco['avg_lh']:.2f} L/h ({eco['fuel_source_note']})",
+                False,
+            ),
+            (
+                "총 연료비",
+                f"{eco['fuel_cost']:,.0f} 원",
+                f"{eco['annual_cost']:,.0f} 원/년",
+                f"연 {eco['annual_cost'] / 10000:,.1f} 만원",
+                False,
+            ),
+            (
+                "총 CO₂ 배출량",
+                f"{eco['co2_kg']:,.2f} kg",
+                f"{eco['annual_co2_kg']:,.1f} kg/년",
+                f"연 {eco['annual_co2_kg'] / 1000:,.2f} tCO₂",
+                False,
+            ),
+            (
+                "절감 연료량",
+                f"{eco['saved_fuel_l']:,.2f} L",
+                f"{eco['annual_saved_fuel_l']:,.1f} L/년",
+                f"절감률 {eco['saving_rate_pct']:.1f}% ({eco['note']})",
+                True,
+            ),
+            (
+                "연료비 절감액",
+                f"{eco['saved_cost']:,.0f} 원",
+                f"{eco['annual_saved_cost']:,.0f} 원/년",
+                f"연 {eco['annual_saved_cost'] / 10000:,.1f} 만원 절감",
+                True,
+            ),
+            (
+                "CO₂ 감축량",
+                f"{eco['saved_co2_kg']:,.2f} kg",
+                f"{eco['annual_saved_co2_kg']:,.1f} kg/년",
+                f"연 {eco['annual_saved_co2_kg'] / 1000:,.2f} tCO₂ (소나무 약 {eco['pine_trees']:,.0f}그루)",
+                True,
+            ),
+        ]
+
+        self.tbl_eco.setRowCount(len(rows_data))
+        for r, (name, meas, annual, note, highlight) in enumerate(rows_data):
+            for c, txt in enumerate((name, meas, annual, note)):
+                it = QTableWidgetItem(txt)
+                if c in (0, 3):
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                else:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                if highlight:
+                    it.setBackground(QColor("#ECFDF5"))
+                    it.setForeground(QColor("#047857" if c in (1, 2, 3) else "#065F46"))
+                    f = it.font()
+                    f.setBold(True)
+                    it.setFont(f)
+                self.tbl_eco.setItem(r, c, it)
+
+    def _export_eco_sheet_to_excel(self):
+        eco = self._compute_eco_numbers()
+        if not eco or not self.xlsx_path or not os.path.isfile(self.xlsx_path):
+            QMessageBox.warning(self, "저장 불가", "먼저 [② 엑셀 생성 + 그래프 그리기]를 실행해 엑셀 파일을 생성해 주세요.")
+            return
+        try:
+            wb = openpyxl.load_workbook(self.xlsx_path)
+            sheet_name = "연료비·CO2분석"
+            if sheet_name in wb.sheetnames:
+                del wb[sheet_name]
+            ws = wb.create_sheet(title=sheet_name)
+            ws.views.sheetView[0].showGridLines = False
+
+            navy_fill = PatternFill("solid", fgColor="1C2541")
+            hl_fill = PatternFill("solid", fgColor="EFF6FF")
+            green_fill = PatternFill("solid", fgColor="ECFDF5")
+            white_f = Font(name="Malgun Gothic", size=11, bold=True, color="FFFFFF")
+            bold_f = Font(name="Malgun Gothic", size=10, bold=True, color="1F2937")
+            green_b = Font(name="Malgun Gothic", size=10, bold=True, color="047857")
+            body_f = Font(name="Malgun Gothic", size=10, color="1F2937")
+            thin = Side(border_style="thin", color="CBD5E1")
+            bdr = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+            # 맨 상측(1행), 좌측(A열)에 여백 1줄씩 확보
+            ws.row_dimensions[1].height = 14
+            ws.column_dimensions["A"].width = 3.5
+
+            ws.merge_cells("B2:E2")
+            ws["B2"] = "■ 연료비 절감 및 CO₂ 감축량 분석 리포트"
+            ws["B2"].font = white_f
+            ws["B2"].fill = navy_fill
+            ws["B2"].alignment = Alignment(horizontal="left", vertical="center")
+            ws.row_dimensions[2].height = 28
+
+            # 1. 입력 조건 (수식 참조용, B4~E12)
+            ws["B4"] = "1. 분석 입력 조건"
+            ws["B4"].font = bold_f
+            params = [
+                ("측정 시간 (초)", round(eco["total_dt"], 2), "#,##0.0", "실측 로그 기준"),
+                ("연료 종류", self.cb_fuel_type.currentText(), "@", "선택 연료"),
+                ("연료 단가 (원/L)", eco["price"], "#,##0", "사용자 설정 단가"),
+                ("CO₂ 배출계수 (kg/L)", eco["co2_factor"], "0.00", "경유 2.58 / 휘발유 2.10 / LPG 1.87"),
+                ("일일 운행시간 (시간/일)", eco["daily_hrs"], "0.0", "연간 환산 기준"),
+                ("연간 운행일수 (일/년)", eco["annual_days"], "#,##0", "연간 환산 기준"),
+                ("연간 환산 배수", "=((C9*3600)/C5)*C10", "#,##0.00", "(일일운행시간 × 3600 ÷ 측정시간) × 연간운행일수"),
+                ("절감 산정 기준", self.cb_saving_mode.currentText(), "@", eco["note"]),
+            ]
+            for idx, (label, val, fmt, note) in enumerate(params, start=5):
+                c1 = ws.cell(idx, 2, label)
+                c2 = ws.cell(idx, 3, val)
+                c3 = ws.cell(idx, 4, note)
+                ws.merge_cells(start_row=idx, start_column=4, end_row=idx, end_column=5)
+                c1.font = bold_f; c1.fill = hl_fill; c1.alignment = Alignment(horizontal="left", vertical="center")
+                c2.font = body_f; c2.number_format = fmt; c2.alignment = Alignment(horizontal="right", vertical="center")
+                c3.font = body_f; c3.alignment = Alignment(horizontal="left", vertical="center")
+                for col_i in range(2, 6):
+                    ws.cell(idx, col_i).border = bdr
+                ws.row_dimensions[idx].height = 21
+
+            # 2. 계산 결과 (엑셀 수식 연동, B14~E23)
+            ws["B14"] = "2. 연료비 절감 및 CO₂ 감축 계산 결과 (엑셀 수식 자동 연동)"
+            ws["B14"].font = bold_f
+            res_headers = ["분석 항목", "측정 구간 실측", "연간 환산 (예상)", "적용 수식 / 비고"]
+            for ci, h in enumerate(res_headers, start=2):
+                c = ws.cell(15, ci, h)
+                c.font = white_f; c.fill = navy_fill; c.alignment = Alignment(horizontal="center", vertical="center"); c.border = bdr
+            ws.row_dimensions[15].height = 23
+
+            result_rows = [
+                ("누적 연료 소비량 (L)", round(eco["fuel_l"], 4), "=C16*$C$11", f"연료 산정: {eco['fuel_source_note']}", "#,##0.00", False),
+                ("총 연료비 (원)", "=C16*$C$7", "=D16*$C$7", "연료량 × 연료단가", "#,##0", False),
+                ("총 CO₂ 배출량 (kg)", "=C16*$C$8", "=D16*$C$8", "연료량 × CO₂배출계수", "#,##0.00", False),
+                ("절감 연료량 (L)", round(eco["saved_fuel_l"], 4), "=C19*$C$11", eco["note"], "#,##0.00", True),
+                ("연료비 절감액 (원)", "=C19*$C$7", "=D19*$C$7", "절감 연료량 × 연료단가", "#,##0", True),
+                ("CO₂ 감축량 (kg)", "=C19*$C$8", "=D19*$C$8", "절감 연료량 × CO₂배출계수", "#,##0.00", True),
+                ("CO₂ 감축량 (tCO₂)", "=C21/1000", "=D21/1000", "CO₂감축량(kg) ÷ 1,000", "#,##0.000", True),
+                ("소나무 식재 효과 (그루)", "=C21/6.6", "=D21/6.6", "CO₂감축량(kg) ÷ 6.6 (30년생 기준)", "#,##0.0", True),
+            ]
+            for offset, (title, meas_val, ann_formula, formula_note, num_fmt, is_hl) in enumerate(result_rows):
+                r = 16 + offset
+                c1 = ws.cell(r, 2, title)
+                c2 = ws.cell(r, 3, meas_val)
+                c3 = ws.cell(r, 4, ann_formula)
+                c4 = ws.cell(r, 5, formula_note)
+                c1.font = green_b if is_hl else bold_f
+                c2.font = green_b if is_hl else body_f
+                c3.font = green_b if is_hl else body_f
+                c4.font = body_f
+                c2.number_format = num_fmt; c2.alignment = Alignment(horizontal="right", vertical="center")
+                c3.number_format = num_fmt; c3.alignment = Alignment(horizontal="right", vertical="center")
+                c4.alignment = Alignment(horizontal="left", vertical="center")
+                for col_i in range(2, 6):
+                    cell = ws.cell(r, col_i)
+                    cell.border = bdr
+                    if is_hl:
+                        cell.fill = green_fill
+                ws.row_dimensions[r].height = 22
+
+            ws.column_dimensions["B"].width = 26
+            ws.column_dimensions["C"].width = 30
+            ws.column_dimensions["D"].width = 24
+            ws.column_dimensions["E"].width = 42
+
+            wb.save(self.xlsx_path)
+            self.log(f"  => 엑셀 '{sheet_name}' 시트 저장 완료: {self.xlsx_path}")
+            self.show_toast("엑셀 파일이 업데이트되었음", 3000)
+        except Exception as e:
+            QMessageBox.critical(self, "저장 오류", f"엑셀 저장 중 오류가 발생했습니다:\n{e}")
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+    win = BLFAnalyzerWindow()
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

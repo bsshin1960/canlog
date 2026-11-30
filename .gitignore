@@ -1,0 +1,26 @@
+# Python bytecode / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# PyInstaller build artifacts & executables
+build/
+dist/
+*.exe
+blf2csv/_build_tmp/
+blf2csv/_dist_new/
+
+# Logs & local user settings
+*.log
+blf2csv/signal_names.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
