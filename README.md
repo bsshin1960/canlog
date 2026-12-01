@@ -31,7 +31,7 @@
   py -m pip install pyinstaller
   py -m PyInstaller --noconfirm --clean --distpath . VehicleDB.spec
   ```
-- **BLF2CSV 분석기 (`BLF2CSV_Analyzer.exe`)**:
+- **DataToChart 분석기 (`DataToChart.exe`)**:
   ```bash
-  py -m PyInstaller --noconfirm --clean --onefile --windowed --name BLF2CSV_Analyzer --distpath . --exclude-module PySide6 --exclude-module shiboken6 --collect-submodules can.interfaces --collect-data cantools --collect-all ICS_VSBIO DataToChart/blf_gui_app.py
+  py -m PyInstaller --noconfirm --clean --onefile --windowed --name DataToChart --distpath . --exclude-module PySide6 --exclude-module shiboken6 --collect-submodules can.interfaces --collect-data cantools --collect-all ICS_VSBIO DataToChart/blf_gui_app.py
   ```

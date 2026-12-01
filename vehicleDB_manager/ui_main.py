@@ -828,24 +828,22 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 변환
     def _find_blf2csv_exe(self) -> Path | None:
-        rel_direct = Path("BLF2CSV_Analyzer.exe")
-        rel_sub = Path("DataToChart") / "BLF2CSV_Analyzer.exe"
-        candidates: List[Path] = []
+        rel_candidates = (
+            Path("DataToChart.exe"),
+            Path("DataToChart") / "DataToChart.exe",
+            Path("BLF2CSV_Analyzer.exe"),
+            Path("DataToChart") / "BLF2CSV_Analyzer.exe",
+        )
+        bases: List[Path] = []
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
-            for base in (exe_dir, exe_dir.parent, exe_dir.parent.parent):
-                candidates.append(base / rel_direct)
-                candidates.append(base / rel_sub)
-        proj_root = Path(__file__).resolve().parent.parent
-        candidates.extend([
-            proj_root / rel_direct,
-            proj_root / rel_sub,
-            Path.cwd() / rel_direct,
-            Path.cwd() / rel_sub,
-        ])
-        for path in candidates:
-            if path.is_file():
-                return path
+            bases.extend([exe_dir, exe_dir.parent, exe_dir.parent.parent])
+        bases.extend([Path(__file__).resolve().parent.parent, Path.cwd()])
+        for base in bases:
+            for rel in rel_candidates:
+                path = base / rel
+                if path.is_file():
+                    return path
         return None
 
     def _find_blf2csv_script(self) -> Path | None:
@@ -882,8 +880,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("BLF2CSV 변환 프로그램(Python)을 실행했습니다.", 5000)
             return
 
-        expected = Path(__file__).resolve().parent.parent / "BLF2CSV_Analyzer.exe"
-        QMessageBox.warning(self, "BLF2CSV", f"실행 파일을 찾지 못했습니다.\n{expected}")
+        expected = Path(__file__).resolve().parent.parent / "DataToChart.exe"
+        QMessageBox.warning(self, "DataToChart", f"실행 파일을 찾지 못했습니다.\n{expected}")
 
     # ------------------------------------------------------------------ 종료
     def open_manual(self) -> None:
