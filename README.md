@@ -26,13 +26,12 @@
 
 ## EXE 실행 파일 빌드 (선택)
 
-- **차량 DB 관리자 (`dist/VehicleDB2/VehicleDB2.exe`)**:
+- **차량 DB 관리자 (`VehicleDB.exe`)**:
   ```bash
   py -m pip install pyinstaller
-  py -m PyInstaller --noconfirm --clean VehicleDB.spec
+  py -m PyInstaller --noconfirm --clean --distpath . VehicleDB.spec
   ```
-- **BLF2CSV 분석기 (`blf2csv/BLF2CSV_Analyzer.exe`)**:
+- **BLF2CSV 분석기 (`BLF2CSV_Analyzer.exe`)**:
   ```bash
-  cd blf2csv
-  py -m PyInstaller --noconfirm --clean --onefile --windowed --name BLF2CSV_Analyzer --exclude-module PySide6 --exclude-module shiboken6 --collect-submodules can.interfaces --collect-data cantools --collect-all ICS_VSBIO blf_gui_app.py
+  py -m PyInstaller --noconfirm --clean --onefile --windowed --name BLF2CSV_Analyzer --distpath . --exclude-module PySide6 --exclude-module shiboken6 --collect-submodules can.interfaces --collect-data cantools --collect-all ICS_VSBIO blf2csv/blf_gui_app.py
   ```

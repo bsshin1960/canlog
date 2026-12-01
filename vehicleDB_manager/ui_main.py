@@ -828,13 +828,21 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 변환
     def _find_blf2csv_exe(self) -> Path | None:
-        rel = Path("BLF2CSV") / "BLF2CSV_Analyzer.exe"
+        rel_direct = Path("BLF2CSV_Analyzer.exe")
+        rel_sub = Path("blf2csv") / "BLF2CSV_Analyzer.exe"
         candidates: List[Path] = []
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
-            candidates.extend([exe_dir / rel, exe_dir.parent / rel, exe_dir.parent.parent / rel])
-        candidates.append(Path(__file__).resolve().parent.parent / rel)
-        candidates.append(Path.cwd() / rel)
+            for base in (exe_dir, exe_dir.parent, exe_dir.parent.parent):
+                candidates.append(base / rel_direct)
+                candidates.append(base / rel_sub)
+        proj_root = Path(__file__).resolve().parent.parent
+        candidates.extend([
+            proj_root / rel_direct,
+            proj_root / rel_sub,
+            Path.cwd() / rel_direct,
+            Path.cwd() / rel_sub,
+        ])
         for path in candidates:
             if path.is_file():
                 return path
@@ -879,9 +887,16 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 종료
     def open_manual(self) -> None:
-        pdf = Path(__file__).resolve().parent.parent / "차량DB관리자_사용_설명서.pdf"
-        if not pdf.is_file():
-            QMessageBox.information(self, "사용 설명서", f"설명서 파일을 찾지 못했습니다.\n{pdf}")
+        name = "차량DB관리자_사용_설명서.pdf"
+        candidates: List[Path] = []
+        if getattr(sys, "frozen", False):
+            exe_dir = Path(sys.executable).resolve().parent
+            candidates.extend([exe_dir / name, exe_dir.parent / name, exe_dir.parent.parent / name])
+        candidates.append(Path(__file__).resolve().parent.parent / name)
+        candidates.append(Path.cwd() / name)
+        pdf = next((p for p in candidates if p.is_file()), None)
+        if pdf is None:
+            QMessageBox.information(self, "사용 설명서", f"설명서 파일을 찾지 못했습니다.\n{candidates[0]}")
             return
         try:
             os.startfile(str(pdf))  # Windows 전용
