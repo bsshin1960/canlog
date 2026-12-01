@@ -1053,10 +1053,19 @@ class CSVToExcelChartWorker(QThread):
 
     def run(self):
         try:
+            agg_meta = {
+                "0.1s": ("0.1초 평균", 0.1),
+                "0.5s": ("0.5초 평균", 0.5),
+                "1s": ("1초 평균", 1.0),
+                "5s": ("5초 평균", 5.0),
+                "10s": ("10초 평균", 10.0),
+                "raw": ("CSV 원본", None),
+            }
+            agg_label, agg_sec = agg_meta.get(self.agg_mode, ("CSV 원본", None))
             self.progress.emit("2단계: CSV에서 선택된 차량 데이터 읽는 중...", 15)
             self.log_msg.emit(
                 f"\n[② 엑셀 생성 + 그래프 그리기 시작] {os.path.basename(self.csv_path)} "
-                f"(선택 항목 {len(self.selected_cols)}개, 집계: {'1초 평균' if self.agg_mode == '1s' else '원본 유지'})"
+                f"(선택 항목 {len(self.selected_cols)}개, 집계: {agg_label})"
             )
 
             all_header_cols = list(read_csv_flexible(self.csv_path, nrows=0).columns)
@@ -1089,12 +1098,17 @@ class CSVToExcelChartWorker(QThread):
             signal_raw_cols = selected_signal_cols
             all_metric_cols = signal_raw_cols + aux_cols
 
-            if self.agg_mode == "1s":
-                df["_sec"] = np.floor(df[self.time_col]).astype(int)
-                grouped_all = df.groupby("_sec", as_index=False)[all_metric_cols].mean()
-                summary = grouped_all[["_sec"] + signal_raw_cols].copy()
-                metric_df = grouped_all.rename(columns={"_sec": "_time_val"})
-                time_fmt = "#,##0"
+            if agg_sec is not None:
+                bucket = np.floor(df[self.time_col] / agg_sec + 1e-9).astype(np.int64)
+                if agg_sec >= 1.0:
+                    df["_agg_t"] = bucket * int(round(agg_sec))
+                    time_fmt = "#,##0"
+                else:
+                    df["_agg_t"] = np.round(bucket * agg_sec, 1)
+                    time_fmt = "0.0"
+                grouped_all = df.groupby("_agg_t", as_index=False)[all_metric_cols].mean()
+                summary = grouped_all[["_agg_t"] + signal_raw_cols].copy()
+                metric_df = grouped_all.rename(columns={"_agg_t": "_time_val"})
             else:
                 summary = df[[self.time_col] + signal_raw_cols].copy().reset_index(drop=True)
                 metric_df = df[[self.time_col] + all_metric_cols].copy().reset_index(drop=True)
@@ -1300,9 +1314,11 @@ class CSVToExcelChartWorker(QThread):
             t_series = metric_df["_time_val"]
             total_span_s = float(t_series.iloc[-1] - t_series.iloc[0]) if len(t_series) > 1 else 0.0
             dt = t_series.diff()
-            valid_dt = dt[(dt > 0) & (dt < 60)]
-            med_dt = float(valid_dt.median()) if len(valid_dt) > 0 else (1.0 if self.agg_mode == "1s" else 0.1)
-            dt = dt.where((dt > 0) & (dt < 60), med_dt)
+            max_valid_dt = max(60.0, (agg_sec or 1.0) * 6.0)
+            valid_dt = dt[(dt > 0) & (dt < max_valid_dt)]
+            default_dt = agg_sec if agg_sec is not None else 0.1
+            med_dt = float(valid_dt.median()) if len(valid_dt) > 0 else default_dt
+            dt = dt.where((dt > 0) & (dt < max_valid_dt), med_dt)
 
             total_dt = float(dt.sum()) if len(dt) > 0 else 0.0
             dist_km = (
@@ -1831,15 +1847,29 @@ class BLFAnalyzerWindow(QMainWindow):
         opt2_lay.setSpacing(6)
 
         agg_row = QHBoxLayout()
+        agg_row.setContentsMargins(0, 0, 0, 0)
+        agg_row.setSpacing(6)
         agg_row.addWidget(QLabel("엑셀 집계:"))
-        self.rb_agg_1s = QRadioButton("1초 평균 (권장)")
-        self.rb_agg_raw = QRadioButton("CSV 원본 유지")
+        self.rb_agg_0_1s = QRadioButton("0.1초")
+        self.rb_agg_0_5s = QRadioButton("0.5초")
+        self.rb_agg_1s = QRadioButton("1초")
+        self.rb_agg_5s = QRadioButton("5초")
+        self.rb_agg_10s = QRadioButton("10초")
+        self.rb_agg_raw = QRadioButton("CSV")
+        self.rb_agg_raw.setToolTip("CSV 원본 그대로 유지")
         self.rb_agg_1s.setChecked(True)
+        self._agg_radio_map = [
+            (self.rb_agg_0_1s, "0.1s"),
+            (self.rb_agg_0_5s, "0.5s"),
+            (self.rb_agg_1s, "1s"),
+            (self.rb_agg_5s, "5s"),
+            (self.rb_agg_10s, "10s"),
+            (self.rb_agg_raw, "raw"),
+        ]
         self.agg_group = QButtonGroup(self)
-        self.agg_group.addButton(self.rb_agg_1s)
-        self.agg_group.addButton(self.rb_agg_raw)
-        agg_row.addWidget(self.rb_agg_1s)
-        agg_row.addWidget(self.rb_agg_raw)
+        for rb, _ in self._agg_radio_map:
+            self.agg_group.addButton(rb)
+            agg_row.addWidget(rb)
         agg_row.addStretch()
         opt2_lay.addLayout(agg_row)
 
@@ -2116,7 +2146,7 @@ class BLFAnalyzerWindow(QMainWindow):
             self.ed_csv, self.btn_browse_csv,
             self.ed_search, self.btn_sel_core, self.btn_sel_all, self.btn_sel_none, self.btn_edit_name,
             self.list_signals,
-            self.rb_agg_1s, self.rb_agg_raw,
+            self.rb_agg_0_1s, self.rb_agg_0_5s, self.rb_agg_1s, self.rb_agg_5s, self.rb_agg_10s, self.rb_agg_raw,
             self.chk_dual, self.cb_dual_1, self.cb_dual_2, self.chk_summary,
             self.btn_run_excel,
         ]
@@ -2668,7 +2698,11 @@ class BLFAnalyzerWindow(QMainWindow):
             QMessageBox.warning(self, "항목 선택 확인", "엑셀과 그래프로 만들 차량 데이터를 1개 이상 선택해 주세요.")
             return
 
-        agg_mode = "1s" if self.rb_agg_1s.isChecked() else "raw"
+        agg_mode = "raw"
+        for rb, mode in self._agg_radio_map:
+            if rb.isChecked():
+                agg_mode = mode
+                break
         dual_pair = None
         if self.chk_dual.isChecked() and len(selected) >= 2:
             d1 = self.cb_dual_1.currentData()
