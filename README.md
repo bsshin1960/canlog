@@ -4,7 +4,7 @@
 
 ## 구성
 
-- `vehicle_db_manager/`: 차량 DB 관리자 메인 프로그램 (PySide6 + PostgreSQL)
+- `vehicleDB_manager/`: 차량 DB 관리자 메인 프로그램 (PySide6 + PostgreSQL)
 - `blf2csv/blf_gui_app.py`: BLF → CSV 변환 및 선택 시그널 엑셀 차트·통계 요약·연료비/CO₂ 분석기 (PyQt6 + python-can + cantools)
 - `install.bat` / `run.bat` / `run_debug.bat`: Python 환경 패키지 설치 및 실행 스크립트
 - `build_exe.bat` / `VehicleDB.spec` / `run_app.py`: PyInstaller 실행 파일 빌드 설정
@@ -21,7 +21,7 @@
    pip install -r requirements.txt
    ```
 2. 프로그램 실행:
-   - 차량 DB 관리자: `run.bat` (또는 `python -m vehicle_db_manager`)
+   - 차량 DB 관리자: `run.bat` (또는 `python -m vehicleDB_manager`)
    - BLF2CSV 단독 실행: `python blf2csv/blf_gui_app.py` (차량 DB 관리자 상단 메뉴 `[변환 → BLF2CSV]`에서도 실행 가능)
 
 ## EXE 실행 파일 빌드 (선택)

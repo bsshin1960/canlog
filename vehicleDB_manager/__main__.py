@@ -1,4 +1,4 @@
-"""실행: python -m vehicle_db_manager  (또는 run.bat)"""
+"""실행: python -m vehicleDB_manager  (또는 run.bat)"""
 import os
 import sys
 import traceback
@@ -39,8 +39,8 @@ def main() -> int:
     from PySide6.QtGui import QFont
     from PySide6.QtWidgets import QApplication
 
-    from vehicle_db_manager import APP_TITLE, theme
-    from vehicle_db_manager.ui_main import MainWindow
+    from vehicleDB_manager import APP_TITLE, theme
+    from vehicleDB_manager.ui_main import MainWindow
 
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
