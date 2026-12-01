@@ -77,7 +77,7 @@ class MainWindow(QMainWindow):
         self.act_find = act("검색·필터", self.open_find, "표에서 찾기 (Ctrl+F)", "Ctrl+F", "search", theme.BLUE)
         self.act_clear = act("필터 지우기", self.clear_filters, "검색·필터를 모두 지운다")
         self.act_quit = act("종료", self.close, "", "Ctrl+Q")
-        self.act_blf2csv = act("BLF2CSV", self.run_blf2csv, "BLF 파일을 CSV로 변환하고 엑셀·그래프를 분석한다", None, "sync", theme.BLUE)
+        self.act_blf2csv = act("DataToChart", self.run_blf2csv, "VSB/BLF 파일을 CSV로 변환하고 엑셀·그래프·통계를 분석한다", None, "sync", theme.BLUE)
         self.act_manual = act("사용 설명서 열기", self.open_manual, "설명서 PDF를 연다", "F1", "info")
         self.act_about = act("프로그램 정보", self.show_about, "", None, "info")
 
@@ -865,9 +865,9 @@ class MainWindow(QMainWindow):
             try:
                 subprocess.Popen([str(exe)], cwd=str(exe.parent))
             except OSError as exc:
-                QMessageBox.warning(self, "BLF2CSV", f"실행하지 못했습니다: {exc}")
+                QMessageBox.warning(self, "DataToChart", f"실행하지 못했습니다: {exc}")
                 return
-            self.statusBar().showMessage("BLF2CSV 변환 프로그램을 실행했습니다.", 5000)
+            self.statusBar().showMessage("DataToChart 변환·분석 프로그램을 실행했습니다.", 5000)
             return
 
         script = self._find_blf2csv_script()
@@ -875,9 +875,9 @@ class MainWindow(QMainWindow):
             try:
                 subprocess.Popen([sys.executable, str(script)], cwd=str(script.parent))
             except OSError as exc:
-                QMessageBox.warning(self, "BLF2CSV", f"실행하지 못했습니다: {exc}")
+                QMessageBox.warning(self, "DataToChart", f"실행하지 못했습니다: {exc}")
                 return
-            self.statusBar().showMessage("BLF2CSV 변환 프로그램(Python)을 실행했습니다.", 5000)
+            self.statusBar().showMessage("DataToChart 변환·분석 프로그램(Python)을 실행했습니다.", 5000)
             return
 
         expected = Path(__file__).resolve().parent.parent / "DataToChart.exe"
@@ -885,16 +885,23 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 종료
     def open_manual(self) -> None:
-        name = "차량DB관리자_사용_설명서.pdf"
-        candidates: List[Path] = []
+        names = ("프로그램 사용 설명서.pdf", "차량DB관리자_사용_설명서.pdf")
+        bases: List[Path] = []
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
-            candidates.extend([exe_dir / name, exe_dir.parent / name, exe_dir.parent.parent / name])
-        candidates.append(Path(__file__).resolve().parent.parent / name)
-        candidates.append(Path.cwd() / name)
-        pdf = next((p for p in candidates if p.is_file()), None)
+            bases.extend([exe_dir, exe_dir.parent, exe_dir.parent.parent])
+        bases.extend([Path(__file__).resolve().parent.parent, Path.cwd()])
+        pdf = None
+        for base in bases:
+            for name in names:
+                cand = base / name
+                if cand.is_file():
+                    pdf = cand
+                    break
+            if pdf is not None:
+                break
         if pdf is None:
-            QMessageBox.information(self, "사용 설명서", f"설명서 파일을 찾지 못했습니다.\n{candidates[0]}")
+            QMessageBox.information(self, "사용 설명서", f"설명서 파일을 찾지 못했습니다.\n{bases[0] / names[0]}")
             return
         try:
             os.startfile(str(pdf))  # Windows 전용
