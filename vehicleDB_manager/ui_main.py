@@ -829,7 +829,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ 변환
     def _find_blf2csv_exe(self) -> Path | None:
         rel_direct = Path("BLF2CSV_Analyzer.exe")
-        rel_sub = Path("blf2csv") / "BLF2CSV_Analyzer.exe"
+        rel_sub = Path("DataToChart") / "BLF2CSV_Analyzer.exe"
         candidates: List[Path] = []
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
@@ -849,7 +849,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _find_blf2csv_script(self) -> Path | None:
-        rel = Path("blf2csv") / "blf_gui_app.py"
+        rel = Path("DataToChart") / "blf_gui_app.py"
         candidates: List[Path] = []
         if getattr(sys, "frozen", False):
             exe_dir = Path(sys.executable).resolve().parent
@@ -882,7 +882,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("BLF2CSV 변환 프로그램(Python)을 실행했습니다.", 5000)
             return
 
-        expected = Path(__file__).resolve().parent.parent / "blf2csv" / "BLF2CSV_Analyzer.exe"
+        expected = Path(__file__).resolve().parent.parent / "BLF2CSV_Analyzer.exe"
         QMessageBox.warning(self, "BLF2CSV", f"실행 파일을 찾지 못했습니다.\n{expected}")
 
     # ------------------------------------------------------------------ 종료
