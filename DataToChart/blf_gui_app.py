@@ -2605,17 +2605,23 @@ class CSVToExcelChartWorker(QThread):
         time_col: str,
         selected_cols: list[str],
         agg_mode: str,
-        dual_axis_pair: tuple[str, str] | None,
-        include_summary: bool,
+        dual_axis_pair: tuple[str, str] | None = None,
+        include_summary: bool = True,
         display_name_map: dict[str, str] | None = None,
         dbc_units: dict[str, str] | None = None,
+        dual_axis_pairs: list[tuple[str, str]] | None = None,
     ):
         super().__init__()
         self.csv_path = csv_path
         self.time_col = time_col
         self.selected_cols = selected_cols
         self.agg_mode = agg_mode
-        self.dual_axis_pair = dual_axis_pair
+        if dual_axis_pairs is not None:
+            self.dual_axis_pairs = list(dual_axis_pairs)
+        elif dual_axis_pair is not None:
+            self.dual_axis_pairs = [dual_axis_pair]
+        else:
+            self.dual_axis_pairs = []
         self.include_summary = include_summary
         self.display_name_map = display_name_map or {}
         self.dbc_units = dbc_units or {}
@@ -2804,18 +2810,24 @@ class CSVToExcelChartWorker(QThread):
                 ws.add_chart(ch, f"{chart_col_letter}{row_anchor}")
                 row_anchor += 17
 
-            # 2중 축 비교 차트
-            dual_labels = None
-            if self.dual_axis_pair:
-                raw1, raw2 = self.dual_axis_pair
-                if raw1 in raw_to_display and raw2 in raw_to_display and raw1 != raw2:
+            # 2중 축 비교 차트 (단일 또는 다중 쌍)
+            dual_labels_list: list[tuple[str, str, str, str]] = []
+            seen_dual_pairs: set[tuple[str, str]] = set()
+            for raw1, raw2 in self.dual_axis_pairs:
+                if (
+                    raw1 in raw_to_display
+                    and raw2 in raw_to_display
+                    and raw1 != raw2
+                    and (raw1, raw2) not in seen_dual_pairs
+                ):
+                    seen_dual_pairs.add((raw1, raw2))
                     idx1 = signal_raw_cols.index(raw1)
                     idx2 = signal_raw_cols.index(raw2)
                     disp1, color1 = col_meta[idx1][1], col_meta[idx1][4]
                     disp2, color2 = col_meta[idx2][1], col_meta[idx2][4]
                     if color1 == color2:
                         color2 = "DC2626" if color1 != "DC2626" else "1D4ED8"
-                    dual_labels = (disp1, disp2, color1, color2)
+                    dual_labels_list.append((disp1, disp2, color1, color2))
 
                     c1 = LineChart()
                     c1.title = f"{disp1} vs {disp2} (2중 축)"
@@ -2856,6 +2868,7 @@ class CSVToExcelChartWorker(QThread):
                     c1 += c2
                     ws.add_chart(c1, f"{chart_col_letter}{row_anchor}")
                     row_anchor += 20
+            dual_labels = dual_labels_list[0] if dual_labels_list else None
 
             # 기초 통계 및 공회전 요약 계산
             stats_rows = []
@@ -3063,6 +3076,7 @@ class CSVToExcelChartWorker(QThread):
                     "time_label": time_label,
                     "col_meta": col_meta,
                     "dual_labels": dual_labels,
+                    "dual_labels_list": dual_labels_list,
                     "stats_rows": stats_rows,
                     "idle_summary": idle_summary,
                     "fuel_metrics": fuel_metrics,
@@ -3210,14 +3224,40 @@ class BLFAnalyzerWindow(QMainWindow):
                 border: 1px solid #CBD5E1;
                 border-radius: 6px;
                 background-color: #FFFFFF;
+                color: #0F172A;
+                selection-background-color: #CBD5E1;
+                selection-color: #0F172A;
                 outline: none;
             }
             QListWidget::item {
                 padding: 4px 6px;
                 border-bottom: 1px solid #F1F5F9;
+                color: #0F172A;
             }
             QListWidget::item:hover {
-                background-color: #EFF6FF;
+                background-color: #F1F5F9;
+                color: #0F172A;
+            }
+            QListWidget::item:selected,
+            QListWidget::item:selected:active,
+            QListWidget::item:selected:!active {
+                background-color: #CBD5E1;
+                color: #0F172A;
+                border-bottom: 1px solid #94A3B8;
+                font-weight: 600;
+            }
+            QTableWidget {
+                background-color: #FFFFFF;
+                color: #0F172A;
+                selection-background-color: #CBD5E1;
+                selection-color: #0F172A;
+                gridline-color: #E2E8F0;
+            }
+            QTableWidget::item:selected,
+            QTableWidget::item:selected:active,
+            QTableWidget::item:selected:!active {
+                background-color: #CBD5E1;
+                color: #0F172A;
             }
             QProgressBar {
                 border: 1px solid #CBD5E1;
@@ -3464,12 +3504,36 @@ class BLFAnalyzerWindow(QMainWindow):
         agg_row.addStretch()
         opt2_lay.addLayout(agg_row)
 
+        dual_hdr_row = QHBoxLayout()
+        dual_hdr_row.setContentsMargins(0, 0, 0, 0)
+        dual_hdr_row.setSpacing(4)
         self.chk_dual = QCheckBox("2중 축 비교 차트 추가")
         self.chk_dual.setChecked(True)
         self.chk_dual.toggled.connect(self._toggle_dual_combos)
-        opt2_lay.addWidget(self.chk_dual)
+        dual_hdr_row.addWidget(self.chk_dual)
+        dual_hdr_row.addStretch()
+
+        self.btn_quick_dual_fuel_spd = QPushButton("+ 연료·차속")
+        self.btn_quick_dual_fuel_spd.setToolTip("연료소모율 vs 차량속도 비교 차트를 목록에 추가합니다")
+        self.btn_quick_dual_fuel_spd.setStyleSheet("padding: 2px 7px; font-size: 8.5pt;")
+        self.btn_quick_dual_fuel_spd.clicked.connect(lambda: self._quick_add_dual_pair("fuel", "speed"))
+        dual_hdr_row.addWidget(self.btn_quick_dual_fuel_spd)
+
+        self.btn_quick_dual_fuel_rpm = QPushButton("+ 연료·RPM")
+        self.btn_quick_dual_fuel_rpm.setToolTip("연료소모율 vs 엔진RPM 비교 차트를 목록에 추가합니다")
+        self.btn_quick_dual_fuel_rpm.setStyleSheet("padding: 2px 7px; font-size: 8.5pt;")
+        self.btn_quick_dual_fuel_rpm.clicked.connect(lambda: self._quick_add_dual_pair("fuel", "rpm"))
+        dual_hdr_row.addWidget(self.btn_quick_dual_fuel_rpm)
+
+        self.btn_clear_dual = QPushButton("비우기")
+        self.btn_clear_dual.setToolTip("추가된 비교 차트 목록을 모두 비웁니다")
+        self.btn_clear_dual.setStyleSheet("padding: 2px 7px; font-size: 8.5pt;")
+        self.btn_clear_dual.clicked.connect(self._clear_dual_pairs)
+        dual_hdr_row.addWidget(self.btn_clear_dual)
+        opt2_lay.addLayout(dual_hdr_row)
 
         dual_row = QHBoxLayout()
+        dual_row.setSpacing(6)
         dual_row.addWidget(QLabel("좌축:"))
         self.cb_dual_1 = QComboBox()
         self.cb_dual_1.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -3478,7 +3542,32 @@ class BLFAnalyzerWindow(QMainWindow):
         self.cb_dual_2 = QComboBox()
         self.cb_dual_2.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         dual_row.addWidget(self.cb_dual_2, 1)
+        self.btn_add_dual = QPushButton("+ 추가")
+        self.btn_add_dual.setToolTip("현재 선택한 좌축·우축 조합을 아래 비교 차트 목록에 추가합니다")
+        self.btn_add_dual.setStyleSheet("padding: 4px 10px;")
+        self.btn_add_dual.clicked.connect(lambda: self._add_dual_pair())
+        dual_row.addWidget(self.btn_add_dual)
         opt2_lay.addLayout(dual_row)
+
+        dual_list_row = QHBoxLayout()
+        dual_list_row.setSpacing(6)
+        self.list_dual_pairs = QListWidget()
+        self.list_dual_pairs.setMinimumHeight(56)
+        self.list_dual_pairs.setMaximumHeight(82)
+        self.list_dual_pairs.setToolTip(
+            "여기에 추가된 모든 2중 축 비교 그래프가 한꺼번에 그려집니다.\n"
+            "(비어 있으면 위 좌축·우축 조합 1개만 생성 · 더블클릭 시 삭제)"
+        )
+        self.list_dual_pairs.itemDoubleClicked.connect(self._remove_dual_pair_item)
+        dual_list_row.addWidget(self.list_dual_pairs, 1)
+        self.btn_del_dual = QPushButton("선택\n삭제")
+        self.btn_del_dual.setMinimumWidth(52)
+        self.btn_del_dual.setMaximumHeight(82)
+        self.btn_del_dual.setToolTip("목록에서 선택한 비교 차트를 제거합니다")
+        self.btn_del_dual.setStyleSheet("padding: 4px 6px; font-size: 8.5pt;")
+        self.btn_del_dual.clicked.connect(self._remove_selected_dual_pair)
+        dual_list_row.addWidget(self.btn_del_dual)
+        opt2_lay.addLayout(dual_list_row)
 
         self.chk_summary = QCheckBox("엑셀 차트 하단에 기초 통계 및 공회전 요약 표 추가")
         self.chk_summary.setChecked(True)
@@ -3738,7 +3827,10 @@ class BLFAnalyzerWindow(QMainWindow):
             self.ed_search, self.btn_sel_core, self.btn_sel_all, self.btn_sel_none, self.btn_edit_name,
             self.list_signals,
             self.rb_agg_0_1s, self.rb_agg_0_5s, self.rb_agg_1s, self.rb_agg_5s, self.rb_agg_10s, self.rb_agg_raw,
-            self.chk_dual, self.cb_dual_1, self.cb_dual_2, self.chk_summary,
+            self.chk_dual, self.cb_dual_1, self.cb_dual_2,
+            self.btn_quick_dual_fuel_spd, self.btn_quick_dual_fuel_rpm, self.btn_clear_dual,
+            self.btn_add_dual, self.list_dual_pairs, self.btn_del_dual,
+            self.chk_summary,
             self.btn_run_excel,
         ]
 
@@ -3818,8 +3910,17 @@ class BLFAnalyzerWindow(QMainWindow):
             self.btn_open_xlsx.setEnabled(bool(self.xlsx_path and os.path.isfile(self.xlsx_path)))
 
     def _toggle_dual_combos(self, enabled: bool):
-        self.cb_dual_1.setEnabled(enabled)
-        self.cb_dual_2.setEnabled(enabled)
+        for w in (
+            self.cb_dual_1,
+            self.cb_dual_2,
+            self.btn_quick_dual_fuel_spd,
+            self.btn_quick_dual_fuel_rpm,
+            self.btn_clear_dual,
+            self.btn_add_dual,
+            self.list_dual_pairs,
+            self.btn_del_dual,
+        ):
+            w.setEnabled(enabled)
 
     # ---------- 파일 탐색 및 자동 감지 ----------
     def _auto_detect_initial_files(self):
@@ -4325,6 +4426,111 @@ class BLFAnalyzerWindow(QMainWindow):
 
         self.cb_dual_1.blockSignals(False)
         self.cb_dual_2.blockSignals(False)
+        self._sync_dual_pairs_with_selection(selected)
+
+    def _get_dual_pairs(self) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        for i in range(self.list_dual_pairs.count()):
+            data = self.list_dual_pairs.item(i).data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, tuple) and len(data) == 2:
+                pairs.append((str(data[0]), str(data[1])))
+        return pairs
+
+    def _refresh_dual_pairs_display(self):
+        for i in range(self.list_dual_pairs.count()):
+            it = self.list_dual_pairs.item(i)
+            data = it.data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, tuple) and len(data) == 2:
+                d1 = self._get_korean_display_name(str(data[0]))
+                d2 = self._get_korean_display_name(str(data[1]))
+                it.setText(f"{i + 1}. {d1}  vs  {d2}")
+
+    def _sync_dual_pairs_with_selection(self, selected: list[str]):
+        sel_set = set(selected)
+        for i in range(self.list_dual_pairs.count() - 1, -1, -1):
+            data = self.list_dual_pairs.item(i).data(Qt.ItemDataRole.UserRole)
+            if not (isinstance(data, tuple) and len(data) == 2 and data[0] in sel_set and data[1] in sel_set):
+                self.list_dual_pairs.takeItem(i)
+        self._refresh_dual_pairs_display()
+
+    def _ensure_signals_checked(self, raw_cols: list[str]):
+        wanted = set(raw_cols)
+        changed = False
+        self._updating_list = True
+        try:
+            for i in range(self.list_signals.count()):
+                it = self.list_signals.item(i)
+                if it.data(Qt.ItemDataRole.UserRole) in wanted and it.checkState() != Qt.CheckState.Checked:
+                    it.setCheckState(Qt.CheckState.Checked)
+                    changed = True
+        finally:
+            self._updating_list = False
+        if changed:
+            self._update_selection_summary_and_combos()
+
+    def _add_dual_pair(self, raw1: str | None = None, raw2: str | None = None) -> bool:
+        if raw1 is None:
+            raw1 = self.cb_dual_1.currentData()
+        if raw2 is None:
+            raw2 = self.cb_dual_2.currentData()
+        if not raw1 or not raw2:
+            QMessageBox.information(self, "선택 확인", "비교할 차량 데이터를 2개 이상 먼저 선택해 주세요.")
+            return False
+        raw1, raw2 = str(raw1), str(raw2)
+        if raw1 == raw2:
+            QMessageBox.warning(self, "동일 항목 확인", "좌축과 우축에 서로 다른 항목을 선택해 주세요.")
+            return False
+
+        existing = self._get_dual_pairs()
+        if (raw1, raw2) in existing or (raw2, raw1) in existing:
+            self.set_status("이미 비교 목록에 추가된 조합입니다.")
+            return False
+
+        it = QListWidgetItem()
+        it.setData(Qt.ItemDataRole.UserRole, (raw1, raw2))
+        self.list_dual_pairs.addItem(it)
+        self._refresh_dual_pairs_display()
+        self.list_dual_pairs.setCurrentItem(it)
+        d1 = self._get_korean_display_name(raw1)
+        d2 = self._get_korean_display_name(raw2)
+        self.set_status(f"비교 차트 추가: {d1} vs {d2} (총 {self.list_dual_pairs.count()}개)")
+        return True
+
+    def _quick_add_dual_pair(self, kind1: str, kind2: str):
+        all_cols = [str(self.list_signals.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.list_signals.count())]
+        if not all_cols:
+            QMessageBox.information(self, "CSV 확인", "먼저 CSV 파일을 불러와 주세요.")
+            return
+        selected = self._get_selected_signals()
+        c1 = find_signal_col(selected, kind1) or find_signal_col(all_cols, kind1)
+        c2 = find_signal_col(selected, kind2) or find_signal_col(all_cols, kind2)
+        kind_names = {"fuel": "연료소모율", "speed": "차량속도", "rpm": "엔진RPM"}
+        if not c1 or not c2 or c1 == c2:
+            QMessageBox.information(
+                self,
+                "항목 없음",
+                f"현재 CSV에서 '{kind_names.get(kind1, kind1)}' 또는 '{kind_names.get(kind2, kind2)}' 항목을 찾지 못했습니다.\n"
+                "좌측 목록에서 직접 선택 후 [+ 추가]를 눌러 주세요.",
+            )
+            return
+        self._ensure_signals_checked([c1, c2])
+        self._add_dual_pair(c1, c2)
+
+    def _remove_dual_pair_item(self, item: QListWidgetItem):
+        row = self.list_dual_pairs.row(item)
+        if row >= 0:
+            self.list_dual_pairs.takeItem(row)
+            self._refresh_dual_pairs_display()
+
+    def _remove_selected_dual_pair(self):
+        rows = sorted({self.list_dual_pairs.row(it) for it in self.list_dual_pairs.selectedItems()}, reverse=True)
+        for r in rows:
+            self.list_dual_pairs.takeItem(r)
+        self._refresh_dual_pairs_display()
+
+    def _clear_dual_pairs(self):
+        self.list_dual_pairs.clear()
+        self.set_status("비교 차트 목록을 비웠습니다.")
 
     # ---------- VSB 파일 병합 ----------
     def _merge_vsb_files(self):
@@ -4507,12 +4713,16 @@ class BLFAnalyzerWindow(QMainWindow):
             if rb.isChecked():
                 agg_mode = mode
                 break
-        dual_pair = None
+        dual_pairs: list[tuple[str, str]] = []
         if self.chk_dual.isChecked() and len(selected) >= 2:
-            d1 = self.cb_dual_1.currentData()
-            d2 = self.cb_dual_2.currentData()
-            if d1 and d2 and d1 != d2:
-                dual_pair = (str(d1), str(d2))
+            listed = self._get_dual_pairs()
+            if listed:
+                dual_pairs = [p for p in listed if p[0] in selected and p[1] in selected and p[0] != p[1]]
+            else:
+                d1 = self.cb_dual_1.currentData()
+                d2 = self.cb_dual_2.currentData()
+                if d1 and d2 and d1 != d2:
+                    dual_pairs = [(str(d1), str(d2))]
 
         self._ensure_dbc_units_loaded()
         display_name_map = {col: self._get_korean_display_name(col) for col in selected}
@@ -4523,10 +4733,11 @@ class BLFAnalyzerWindow(QMainWindow):
             time_col=self.time_col,
             selected_cols=selected,
             agg_mode=agg_mode,
-            dual_axis_pair=dual_pair,
+            dual_axis_pair=dual_pairs[0] if dual_pairs else None,
             include_summary=self.chk_summary.isChecked(),
             display_name_map=display_name_map,
             dbc_units=self.dbc_units,
+            dual_axis_pairs=dual_pairs,
         )
         self._worker.progress.connect(self.set_status)
         self._worker.log_msg.connect(self.log)
@@ -4569,9 +4780,12 @@ class BLFAnalyzerWindow(QMainWindow):
         summary: pd.DataFrame = result["summary_df"]
         time_label: str = result["time_label"]
         col_meta = result["col_meta"]
-        dual_labels = result["dual_labels"]
+        dual_labels_list = result.get("dual_labels_list")
+        if dual_labels_list is None:
+            single_dual = result.get("dual_labels")
+            dual_labels_list = [single_dual] if single_dual else []
 
-        n_plots = len(col_meta) + (1 if dual_labels else 0)
+        n_plots = len(col_meta) + len(dual_labels_list)
         # 개별 그래프 높이 80% 증대 (2.9 -> 5.22 in) + 다음 그래프와의 간격 2배 증대
         per_plot_h = 2.9 * 1.8
         gap_h = 0.65
@@ -4595,9 +4809,8 @@ class BLFAnalyzerWindow(QMainWindow):
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
 
-        if dual_labels:
-            disp1, disp2, color1, color2 = dual_labels
-            ax1 = axes[n_plots - 1][0]
+        for d_idx, (disp1, disp2, color1, color2) in enumerate(dual_labels_list):
+            ax1 = axes[len(col_meta) + d_idx][0]
             ax2 = ax1.twinx()
 
             l1, = ax1.plot(x, summary[disp1].values, color=f"#{color1}", linewidth=1.4, label=disp1)
