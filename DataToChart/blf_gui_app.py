@@ -2259,7 +2259,7 @@ class VSBToBLFWorker(QThread):
                 )
             else:
                 self.progress.emit(
-                    f"① VSB 폴더 일괄 변환 완료! 총 {len(out_blfs)}개 BLF 저장 (2단계에 첫 번째 BLF 자동 입력)",
+                    f"① VSB 폴더 일괄 변환 완료! 총 {len(out_blfs)}개 BLF 저장 (2단계에 BLF 폴더 자동 입력)",
                     100,
                 )
             self.finished_ok.emit(out_blfs, total_written, total_skipped, total_out_mb, failed_items)
@@ -2637,9 +2637,9 @@ class CSVToExcelChartWorker(QThread):
                 "raw": ("CSV 원본", None),
             }
             agg_label, agg_sec = agg_meta.get(self.agg_mode, ("CSV 원본", None))
-            self.progress.emit("2단계: CSV에서 선택된 차량 데이터 읽는 중...", 15)
+            self.progress.emit("3단계: CSV에서 선택된 차량 데이터 읽는 중...", 15)
             self.log_msg.emit(
-                f"\n[② 엑셀 생성 + 그래프 그리기 시작] {os.path.basename(self.csv_path)} "
+                f"\n[③ 엑셀 생성 + 그래프 그리기 시작] {os.path.basename(self.csv_path)} "
                 f"(선택 항목 {len(self.selected_cols)}개, 집계: {agg_label})"
             )
 
@@ -2669,7 +2669,7 @@ class CSVToExcelChartWorker(QThread):
             if df.empty:
                 raise RuntimeError("CSV에 유효한 수치 데이터가 없습니다.")
 
-            self.progress.emit("2단계: 데이터 집계 및 정리 중...", 35)
+            self.progress.emit("3단계: 데이터 집계 및 정리 중...", 35)
             signal_raw_cols = selected_signal_cols
             all_metric_cols = signal_raw_cols + aux_cols
 
@@ -2715,7 +2715,7 @@ class CSVToExcelChartWorker(QThread):
 
             out_xlsx = os.path.splitext(self.csv_path)[0] + ".xlsx"
 
-            self.progress.emit("2단계: 엑셀 워크시트 작성 중...", 52)
+            self.progress.emit("3단계: 엑셀 워크시트 작성 중...", 52)
             wb = openpyxl.Workbook()
             ws = wb.active
             ws.title = "요약"
@@ -2777,7 +2777,7 @@ class CSVToExcelChartWorker(QThread):
                 ws.column_dimensions[get_column_letter(c_idx)].width = 11.5
 
             # 차트 생성
-            self.progress.emit("2단계: 엑셀 시계열 및 2중 축 차트 생성 중...", 72)
+            self.progress.emit("3단계: 엑셀 시계열 및 2중 축 차트 생성 중...", 72)
             max_row = len(summary) + 1
             cats = Reference(ws, min_col=1, min_row=2, max_row=max_row)
             tick_skip = compute_tick_skip(len(summary))
@@ -2985,7 +2985,7 @@ class CSVToExcelChartWorker(QThread):
             }
 
             if self.include_summary:
-                self.progress.emit("2단계: 엑셀 하단 기초 통계·공회전 요약 작성 중...", 86)
+                self.progress.emit("3단계: 엑셀 하단 기초 통계·공회전 요약 작성 중...", 86)
                 sr = row_anchor
                 table_end_col = chart_col + 10
 
@@ -3057,7 +3057,7 @@ class CSVToExcelChartWorker(QThread):
                 if ws.row_dimensions[r].height is None:
                     ws.row_dimensions[r].height = 15.5
 
-            self.progress.emit("2단계: 엑셀 파일 저장 중...", 95)
+            self.progress.emit("3단계: 엑셀 파일 저장 중...", 95)
             wb.save(out_xlsx)
 
             chart_cnt = len(ws._charts)
@@ -3068,7 +3068,7 @@ class CSVToExcelChartWorker(QThread):
             if idle_summary:
                 self.log_msg.emit(f"     {idle_summary}")
 
-            self.progress.emit("② 엑셀 파일 생성 및 그래프 그리기가 완료되었습니다!", 100)
+            self.progress.emit("③ 엑셀 파일 생성 및 그래프 그리기가 완료되었습니다!", 100)
             self.finished_ok.emit(
                 {
                     "xlsx_path": out_xlsx,
@@ -3095,8 +3095,8 @@ class BLFAnalyzerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("차량 평가 데이터 분석기")
-        self.resize(1180, 820)
-        self.setMinimumSize(960, 700)
+        self.resize(1240, 880)
+        self.setMinimumSize(1020, 760)
         self.setAcceptDrops(True)
 
         self.script_dir = (
@@ -3130,7 +3130,7 @@ class BLFAnalyzerWindow(QMainWindow):
         self._auto_detect_initial_files()
 
         if not HAS_CAN_LIBS:
-            self.log("[안내] python-can / cantools가 설치되지 않아 ① BLF→CSV 기능은 패키지 설치 후 사용 가능합니다.")
+            self.log("[안내] python-can / cantools가 설치되지 않아 ② BLF → CSV 기능은 패키지 설치 후 사용 가능합니다.")
 
     def _apply_global_style(self):
         self.setStyleSheet(
@@ -3417,7 +3417,7 @@ class BLFAnalyzerWindow(QMainWindow):
         b_lay.addWidget(splitter, 1)
 
         # --- 좌측: CSV 데이터 선택 & 엑셀/그래프 실행 패널 ---
-        left_group = QGroupBox(" 3단계: CSV 차량 데이터 선택 → 동일 이름 엑셀(.xlsx) 생성 & 그래프 ")
+        left_group = QGroupBox(" 3단계: CSV 차량 데이터 선택 → 동일 이름 엑셀(.xlsx) 생성 && 그래프 ")
         l_lay = QVBoxLayout(left_group)
         l_lay.setSpacing(8)
 
@@ -3466,15 +3466,17 @@ class BLFAnalyzerWindow(QMainWindow):
 
         # 체크박스 시그널 리스트
         self.list_signals = QListWidget()
+        self.list_signals.setMinimumHeight(88)
         self.list_signals.itemChanged.connect(self._on_signal_item_changed)
         self.list_signals.itemDoubleClicked.connect(self._edit_signal_item_name)
         l_lay.addWidget(self.list_signals, 1)
 
         # 엑셀 & 그래프 세부 옵션
         opt2_box = QFrame()
+        opt2_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         opt2_box.setStyleSheet("QFrame { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 6px; }")
         opt2_lay = QVBoxLayout(opt2_box)
-        opt2_lay.setContentsMargins(8, 8, 8, 8)
+        opt2_lay.setContentsMargins(8, 7, 8, 7)
         opt2_lay.setSpacing(6)
 
         agg_row = QHBoxLayout()
@@ -3514,18 +3516,21 @@ class BLFAnalyzerWindow(QMainWindow):
         dual_hdr_row.addStretch()
 
         self.btn_quick_dual_fuel_spd = QPushButton("+ 연료·차속")
+        self.btn_quick_dual_fuel_spd.setFixedHeight(25)
         self.btn_quick_dual_fuel_spd.setToolTip("연료소모율 vs 차량속도 비교 차트를 목록에 추가합니다")
         self.btn_quick_dual_fuel_spd.setStyleSheet("padding: 2px 7px; font-size: 8.5pt;")
         self.btn_quick_dual_fuel_spd.clicked.connect(lambda: self._quick_add_dual_pair("fuel", "speed"))
         dual_hdr_row.addWidget(self.btn_quick_dual_fuel_spd)
 
         self.btn_quick_dual_fuel_rpm = QPushButton("+ 연료·RPM")
+        self.btn_quick_dual_fuel_rpm.setFixedHeight(25)
         self.btn_quick_dual_fuel_rpm.setToolTip("연료소모율 vs 엔진RPM 비교 차트를 목록에 추가합니다")
         self.btn_quick_dual_fuel_rpm.setStyleSheet("padding: 2px 7px; font-size: 8.5pt;")
         self.btn_quick_dual_fuel_rpm.clicked.connect(lambda: self._quick_add_dual_pair("fuel", "rpm"))
         dual_hdr_row.addWidget(self.btn_quick_dual_fuel_rpm)
 
         self.btn_clear_dual = QPushButton("비우기")
+        self.btn_clear_dual.setFixedHeight(25)
         self.btn_clear_dual.setToolTip("추가된 비교 차트 목록을 모두 비웁니다")
         self.btn_clear_dual.setStyleSheet("padding: 2px 7px; font-size: 8.5pt;")
         self.btn_clear_dual.clicked.connect(self._clear_dual_pairs)
@@ -3536,15 +3541,18 @@ class BLFAnalyzerWindow(QMainWindow):
         dual_row.setSpacing(6)
         dual_row.addWidget(QLabel("좌축:"))
         self.cb_dual_1 = QComboBox()
+        self.cb_dual_1.setFixedHeight(28)
         self.cb_dual_1.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         dual_row.addWidget(self.cb_dual_1, 1)
         dual_row.addWidget(QLabel("우축:"))
         self.cb_dual_2 = QComboBox()
+        self.cb_dual_2.setFixedHeight(28)
         self.cb_dual_2.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         dual_row.addWidget(self.cb_dual_2, 1)
         self.btn_add_dual = QPushButton("+ 추가")
+        self.btn_add_dual.setFixedHeight(28)
         self.btn_add_dual.setToolTip("현재 선택한 좌축·우축 조합을 아래 비교 차트 목록에 추가합니다")
-        self.btn_add_dual.setStyleSheet("padding: 4px 10px;")
+        self.btn_add_dual.setStyleSheet("padding: 3px 10px;")
         self.btn_add_dual.clicked.connect(lambda: self._add_dual_pair())
         dual_row.addWidget(self.btn_add_dual)
         opt2_lay.addLayout(dual_row)
@@ -3552,8 +3560,7 @@ class BLFAnalyzerWindow(QMainWindow):
         dual_list_row = QHBoxLayout()
         dual_list_row.setSpacing(6)
         self.list_dual_pairs = QListWidget()
-        self.list_dual_pairs.setMinimumHeight(56)
-        self.list_dual_pairs.setMaximumHeight(82)
+        self.list_dual_pairs.setFixedHeight(68)
         self.list_dual_pairs.setToolTip(
             "여기에 추가된 모든 2중 축 비교 그래프가 한꺼번에 그려집니다.\n"
             "(비어 있으면 위 좌축·우축 조합 1개만 생성 · 더블클릭 시 삭제)"
@@ -3561,8 +3568,7 @@ class BLFAnalyzerWindow(QMainWindow):
         self.list_dual_pairs.itemDoubleClicked.connect(self._remove_dual_pair_item)
         dual_list_row.addWidget(self.list_dual_pairs, 1)
         self.btn_del_dual = QPushButton("선택\n삭제")
-        self.btn_del_dual.setMinimumWidth(52)
-        self.btn_del_dual.setMaximumHeight(82)
+        self.btn_del_dual.setFixedSize(56, 68)
         self.btn_del_dual.setToolTip("목록에서 선택한 비교 차트를 제거합니다")
         self.btn_del_dual.setStyleSheet("padding: 4px 6px; font-size: 8.5pt;")
         self.btn_del_dual.clicked.connect(self._remove_selected_dual_pair)
@@ -4700,7 +4706,7 @@ class BLFAnalyzerWindow(QMainWindow):
             return
         csv_path = self.ed_csv.text().strip()
         if not csv_path or not os.path.isfile(csv_path):
-            QMessageBox.warning(self, "CSV 확인", "먼저 ① BLF → CSV 변환을 실행하거나 기존 CSV 파일을 열어 주세요.")
+            QMessageBox.warning(self, "CSV 확인", "먼저 ② BLF → CSV 변환을 실행하거나 기존 CSV 파일을 열어 주세요.")
             return
 
         selected = self._get_selected_signals()
@@ -4767,7 +4773,7 @@ class BLFAnalyzerWindow(QMainWindow):
         ax.text(
             0.5,
             0.5,
-            "좌측에서 차량 데이터를 선택하고\n[② 엑셀 생성 + 그래프 그리기]를 클릭하면\n이곳에 시계열 그래프가 표시됩니다.",
+            "좌측에서 차량 데이터를 선택하고\n[③ 엑셀 생성 + 그래프 그리기]를 클릭하면\n이곳에 시계열 그래프가 표시됩니다.",
             ha="center",
             va="center",
             fontsize=11,
@@ -5057,7 +5063,7 @@ class BLFAnalyzerWindow(QMainWindow):
         if eco is None:
             self.btn_export_eco_xlsx.setEnabled(False)
             placeholder_rows = [
-                ("누적 연료 소비량", "-", "-", "[② 엑셀 생성 + 그래프 그리기] 실행 후 자동 계산"),
+                ("누적 연료 소비량", "-", "-", "[③ 엑셀 생성 + 그래프 그리기] 실행 후 자동 계산"),
                 ("총 연료비", "-", "-", "연료량 × 연료 단가"),
                 ("총 CO₂ 배출량", "-", "-", "연료량 × CO₂ 배출계수"),
                 ("절감 연료량", "-", "-", "공회전 / 전기구동 / 절감률 / 기준연비 기준"),
@@ -5141,7 +5147,7 @@ class BLFAnalyzerWindow(QMainWindow):
     def _export_eco_sheet_to_excel(self):
         eco = self._compute_eco_numbers()
         if not eco or not self.xlsx_path or not os.path.isfile(self.xlsx_path):
-            QMessageBox.warning(self, "저장 불가", "먼저 [② 엑셀 생성 + 그래프 그리기]를 실행해 엑셀 파일을 생성해 주세요.")
+            QMessageBox.warning(self, "저장 불가", "먼저 [③ 엑셀 생성 + 그래프 그리기]를 실행해 엑셀 파일을 생성해 주세요.")
             return
         try:
             wb = openpyxl.load_workbook(self.xlsx_path)
