@@ -11,6 +11,7 @@ import sys
 import json
 import math
 import glob
+import struct
 from datetime import datetime
 from collections import Counter
 
@@ -33,14 +34,484 @@ except ImportError:
     cantools = None
     HAS_CAN_LIBS = False
 
+class _PurePythonVSBFlags:
+    """ICS-VSBIO 미설치 환경에서도 동작하도록 VSBFlags.h 상수를 내장한 순수 Python 플래그 모음."""
+
+    NETID_DEVICE = 0
+    NETID_HSCAN = 1
+    NETID_MSCAN = 2
+    NETID_SWCAN = 3
+    NETID_LSFTCAN = 4
+    NETID_HSCAN2 = 42
+    NETID_HSCAN3 = 44
+    NETID_HSCAN4 = 61
+    NETID_HSCAN5 = 62
+    NETID_SWCAN2 = 68
+    NETID_HSCAN6 = 96
+    NETID_HSCAN7 = 97
+    NETID_LSFTCAN2 = 99
+
+    SPY_PROTOCOL_CUSTOM = 0
+    SPY_PROTOCOL_CAN = 1
+    SPY_PROTOCOL_GMLAN = 2
+    SPY_PROTOCOL_J1939 = 15
+    SPY_PROTOCOL_CANFD = 30
+
+    SPY_STATUS_GLOBAL_ERR = 0x01
+    SPY_STATUS_TX_MSG = 0x02
+    SPY_STATUS_XTD_FRAME = 0x04
+    SPY_STATUS_REMOTE_FRAME = 0x08
+    SPY_STATUS_AUDIO_COMMENT = 0x400000
+    SPY_STATUS_GPS_DATA = 0x800000
+    SPY_STATUS_TEXT_COMMENT = 0x2000000
+    SPY_STATUS_CANFD = 0x20000000
+
+    SPY_STATUS2_ERROR_FRAME = 0x20000
+
+    SPY_STATUS3_CANFD_ESI = 0x01
+    SPY_STATUS3_CANFD_IDE = 0x02
+    SPY_STATUS3_CANFD_RTR = 0x04
+    SPY_STATUS3_CANFD_FDF = 0x08
+    SPY_STATUS3_CANFD_BRS = 0x10
+
+    HARDWARE_TIMESTAMP_ID_NONE = 0
+    HARDWARE_TIMESTAMP_ID_NEOVI = 4
+    HARDWARE_TIMESTAMP_ID_NEOv6_VCAN = 6
+    HARDWARE_TIMESTAMP_ID_DOUBLE_SEC = 7
+    HARDWARE_TIMESTAMP_ID_NEORED_10US = 8
+    HARDWARE_TIMESTAMP_ID_NEORED_25NS = 9
+    HARDWARE_TIMESTAMP_ID_NEORED_10NS = 10
+
+    ICS_EPOCH_OFFSET = 1167609600000000000
+
+
+_VSB_RECORD_STRUCT = struct.Struct("<6I10BhI8s2IIB3s")
+_VSB_U32_STRUCT = struct.Struct("<I")
+_VSB_II_STRUCT = struct.Struct("<II")
+_VSB_DOUBLE_STRUCT = struct.Struct("<d")
+
+
+class _PurePythonVSBMessageBuffer:
+    """icsSpyMessageVSB 64바이트 구조체 및 추가 페이로드 버퍼."""
+
+    __slots__ = (
+        "StatusBitField",
+        "StatusBitField2",
+        "TimeHardware",
+        "TimeHardware2",
+        "TimeSystem",
+        "TimeSystem2",
+        "TimeStampHardwareID",
+        "TimeStampSystemID",
+        "NetworkID",
+        "NodeID",
+        "Protocol",
+        "MessagePieceID",
+        "ExtraDataPtrEnabled",
+        "NumberBytesHeader",
+        "NumberBytesData",
+        "NetworkID2",
+        "DescriptionID",
+        "ArbIDOrHeader",
+        "Data",
+        "StatusBitField3",
+        "StatusBitField4",
+        "ExtraDataPtr",
+        "MiscData",
+        "Reserved",
+        "_edp_data",
+        "_raw_record",
+    )
+
+    def __init__(self, _capacity: int = 64):
+        self.StatusBitField = 0
+        self.StatusBitField2 = 0
+        self.TimeHardware = 0
+        self.TimeHardware2 = 0
+        self.TimeSystem = 0
+        self.TimeSystem2 = 0
+        self.TimeStampHardwareID = 0
+        self.TimeStampSystemID = 0
+        self.NetworkID = 0
+        self.NodeID = 0
+        self.Protocol = 0
+        self.MessagePieceID = 0
+        self.ExtraDataPtrEnabled = 0
+        self.NumberBytesHeader = 0
+        self.NumberBytesData = 0
+        self.NetworkID2 = 0
+        self.DescriptionID = 0
+        self.ArbIDOrHeader = 0
+        self.Data = b"\x00" * 8
+        self.StatusBitField3 = 0
+        self.StatusBitField4 = 0
+        self.ExtraDataPtr = 0
+        self.MiscData = 0
+        self.Reserved = b"\x00" * 3
+        self._edp_data = b""
+        self._raw_record = b"\x00" * 64
+
+    def populate_from_bytes(self, hdr64: bytes, edp_data: bytes = b"", raw_record: bytes | None = None):
+        (
+            self.StatusBitField,
+            self.StatusBitField2,
+            self.TimeHardware,
+            self.TimeHardware2,
+            self.TimeSystem,
+            self.TimeSystem2,
+            self.TimeStampHardwareID,
+            self.TimeStampSystemID,
+            self.NetworkID,
+            self.NodeID,
+            self.Protocol,
+            self.MessagePieceID,
+            self.ExtraDataPtrEnabled,
+            self.NumberBytesHeader,
+            self.NumberBytesData,
+            self.NetworkID2,
+            self.DescriptionID,
+            self.ArbIDOrHeader,
+            self.Data,
+            self.StatusBitField3,
+            self.StatusBitField4,
+            self.ExtraDataPtr,
+            self.MiscData,
+            self.Reserved,
+        ) = _VSB_RECORD_STRUCT.unpack_from(hdr64, 0)
+        self._edp_data = edp_data
+        self._raw_record = raw_record if raw_record is not None else (hdr64 + edp_data if edp_data else hdr64)
+
+
+class _PurePythonVSBReader:
+    """VSB 포맷(0x101 / 0x102 / 0x103 / 0x104)을 순수 Python으로 읽는 리더."""
+
+    def __init__(self, filepath: str):
+        self.filepath = filepath
+        self.fh = None
+        self.file_size = 0
+        self.version = 0
+        self.msg_start_pos = 0
+        self.current_msg_pos = 0
+        self.edp_start_pos = 0
+        self.current_edp_pos = 0
+        self.current_edp_idx = 1
+        self.error_msg = ""
+        self._closed = False
+        self._init_error = False
+
+        try:
+            self.fh = open(filepath, "rb", buffering=1024 * 1024)
+            self.fh.seek(0, os.SEEK_END)
+            self.file_size = self.fh.tell()
+            self.fh.seek(0, os.SEEK_SET)
+
+            magic = self.fh.read(6)
+            ver_bytes = self.fh.read(4)
+            if len(magic) != 6 or magic != b"icsbin" or len(ver_bytes) != 4:
+                self.error_msg = f"{os.path.basename(filepath)}: Invalid vsb file"
+                self._init_error = True
+                self.close()
+                return
+
+            (self.version,) = _VSB_U32_STRUCT.unpack(ver_bytes)
+            if self.version == 0x101:
+                self._init_101()
+            elif self.version == 0x102:
+                self._init_102()
+            elif self.version == 0x103:
+                self._init_103()
+            elif self.version == 0x104:
+                self._init_104()
+            else:
+                self.error_msg = f"{os.path.basename(filepath)}: Invalid version (0x{self.version:X})"
+                self._init_error = True
+                self.close()
+        except Exception as exc:
+            self.error_msg = f"{os.path.basename(filepath)}: {exc}"
+            self._init_error = True
+            self.close()
+
+    def _init_101(self):
+        raw = self.fh.read(4)
+        if len(raw) == 4:
+            (vs3_size,) = _VSB_U32_STRUCT.unpack(raw)
+            if vs3_size > 0:
+                self.fh.seek(vs3_size, os.SEEK_CUR)
+        self.msg_start_pos = self.current_msg_pos = self.fh.tell()
+
+    def _init_102(self):
+        self.current_edp_idx = 1
+        loc_before = self.fh.tell()
+        raw = self.fh.read(4)
+        if len(raw) == 4:
+            (edp_size,) = _VSB_U32_STRUCT.unpack(raw)
+            if edp_size >= 12:
+                tag = self.fh.read(12)
+                if tag == b"EDP_SECTION\x00":
+                    self.edp_start_pos = self.current_edp_pos = self.fh.tell()
+                    self.fh.seek(edp_size - 12, os.SEEK_CUR)
+                    self.msg_start_pos = self.current_msg_pos = self.fh.tell()
+                    return
+            self.fh.seek(loc_before, os.SEEK_SET)
+        self.msg_start_pos = self.current_msg_pos = self.fh.tell()
+
+    def _init_103(self):
+        self._init_102()
+        raw = self.fh.read(4)
+        comment_len = _VSB_U32_STRUCT.unpack(raw)[0] if len(raw) == 4 else 0
+        if comment_len > 0:
+            self.fh.seek(comment_len * 2, os.SEEK_CUR)
+        self.fh.seek(16, os.SEEK_CUR)
+        self.msg_start_pos = self.current_msg_pos = self.fh.tell()
+
+    def _init_104(self):
+        self.msg_start_pos = self.current_msg_pos = self.fh.tell()
+
+    def _get_edp(self, requested_edp: int) -> bytes:
+        self.fh.seek(self.current_edp_pos, os.SEEK_SET)
+        if requested_edp < self.current_edp_idx:
+            self.fh.seek(self.edp_start_pos, os.SEEK_SET)
+            self.current_edp_pos = self.edp_start_pos
+            self.current_edp_idx = 1
+        while requested_edp > self.current_edp_idx:
+            sz_raw = self.fh.read(4)
+            if len(sz_raw) != 4:
+                raise EOFError("VSB EDP 섹션을 읽는 중 예기치 않은 파일 끝에 도달했습니다.")
+            (sz,) = _VSB_U32_STRUCT.unpack(sz_raw)
+            self.fh.seek(sz, os.SEEK_CUR)
+            self.current_edp_pos = self.fh.tell()
+            self.current_edp_idx += 1
+
+        sz_raw = self.fh.read(4)
+        if len(sz_raw) != 4:
+            raise EOFError("VSB EDP 크기를 읽을 수 없습니다.")
+        (edp_size,) = _VSB_U32_STRUCT.unpack(sz_raw)
+        if edp_size < 0 or self.current_edp_pos + 4 + edp_size > self.file_size:
+            raise ValueError("VSB 페이로드 크기가 파일 크기를 초과합니다.")
+        edp_data = self.fh.read(edp_size)
+        if len(edp_data) != edp_size:
+            raise EOFError("VSB EDP 데이터를 끝까지 읽을 수 없습니다.")
+        self.current_edp_pos += 4 + edp_size
+        self.current_edp_idx += 1
+        self.fh.seek(self.current_msg_pos, os.SEEK_SET)
+        return edp_data
+
+    def read_next(self, buf: _PurePythonVSBMessageBuffer) -> tuple[int, int]:
+        if self._init_error or self.fh is None:
+            return _PurePythonVSBIO.eError, 64
+        # 0x103 트레일러(VSBSpyMsgTime = 24B) 및 EOF 처리 (VSBIO.cpp 기준)
+        if self.current_msg_pos + 24 >= self.file_size:
+            self.close()
+            return _PurePythonVSBIO.eEndOfFile, 64
+
+        hdr64 = self.fh.read(64)
+        if len(hdr64) < 64:
+            self.close()
+            return _PurePythonVSBIO.eEndOfFile, 64
+        self.current_msg_pos += 64
+
+        edp_enabled = hdr64[30]
+        (edp_val,) = _VSB_U32_STRUCT.unpack_from(hdr64, 56)
+        edp_data = b""
+        raw_hdr = hdr64
+
+        if self.version == 0x101:
+            hw_id = hdr64[24] ^ 0x80
+            if hw_id & 0x80:
+                hw_id = _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_DOUBLE_SEC
+            raw_hdr = hdr64[:24] + bytes((hw_id,)) + hdr64[25:30] + b"\x00" + hdr64[31:56] + b"\x00\x00\x00\x00" + hdr64[60:64]
+            buf.populate_from_bytes(raw_hdr, b"", raw_hdr)
+            return _PurePythonVSBIO.eSuccess, 64
+
+        if self.version in (0x102, 0x103):
+            if edp_enabled and edp_val:
+                try:
+                    edp_data = self._get_edp(edp_val)
+                except ValueError as exc:
+                    self.error_msg = str(exc)
+                    return _PurePythonVSBIO.eInvalidPayloadSize, 64
+                except Exception as exc:
+                    self.error_msg = str(exc)
+                    return _PurePythonVSBIO.eError, 64
+                raw_hdr = hdr64[:56] + _VSB_U32_STRUCT.pack(len(edp_data)) + hdr64[60:64]
+            else:
+                raw_hdr = hdr64[:30] + b"\x00" + hdr64[31:56] + b"\x00\x00\x00\x00" + hdr64[60:64]
+
+            if self.version == 0x103:
+                hw_id = raw_hdr[24] ^ 0x80
+                if hw_id & 0x80:
+                    hw_id = _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_DOUBLE_SEC
+                raw_hdr = raw_hdr[:24] + bytes((hw_id,)) + raw_hdr[25:]
+
+            raw_rec = raw_hdr + edp_data if edp_data else raw_hdr
+            buf.populate_from_bytes(raw_hdr, edp_data, raw_rec)
+            return _PurePythonVSBIO.eSuccess, len(raw_rec)
+
+        # 0x104
+        if edp_enabled and edp_val:
+            if self.current_msg_pos + edp_val > self.file_size:
+                self.error_msg = "VSB 페이로드 크기가 파일 크기를 초과합니다."
+                return _PurePythonVSBIO.eInvalidPayloadSize, 64 + edp_val
+            edp_data = self.fh.read(edp_val)
+            if len(edp_data) != edp_val:
+                self.error_msg = "VSB 추가 페이로드를 읽는 중 파일이 손상되었습니다."
+                return _PurePythonVSBIO.eError, 64 + edp_val
+            self.current_msg_pos += edp_val
+            raw_rec = hdr64 + edp_data
+            buf.populate_from_bytes(hdr64, edp_data, raw_rec)
+            return _PurePythonVSBIO.eSuccess, len(raw_rec)
+
+        if edp_enabled or edp_val:
+            raw_hdr = hdr64[:30] + b"\x00" + hdr64[31:56] + b"\x00\x00\x00\x00" + hdr64[60:64]
+        buf.populate_from_bytes(raw_hdr, b"", raw_hdr)
+        return _PurePythonVSBIO.eSuccess, 64
+
+    def get_progress(self) -> int:
+        denom = self.file_size - self.msg_start_pos
+        if denom <= 0:
+            return 100
+        return max(0, min(100, int(((self.current_msg_pos - self.msg_start_pos) / denom) * 100)))
+
+    def close(self):
+        if not self._closed and self.fh is not None:
+            try:
+                self.fh.close()
+            except Exception:
+                pass
+        self.fh = None
+        self._closed = True
+
+
+class _PurePythonVSBWriter:
+    """VSB 0x104 포맷을 순수 Python으로 쓰는 라이터."""
+
+    def __init__(self, filepath: str):
+        self.filepath = filepath
+        self.fh = open(filepath, "wb", buffering=1024 * 1024)
+        self.fh.write(b"icsbin" + _VSB_U32_STRUCT.pack(0x104))
+
+    def write_message(self, buf: _PurePythonVSBMessageBuffer, _size: int) -> bool:
+        self.fh.write(buf._raw_record)
+        return True
+
+    def close(self):
+        if self.fh is not None:
+            try:
+                self.fh.flush()
+                self.fh.close()
+            finally:
+                self.fh = None
+
+
+class _PurePythonVSBIO:
+    """ICS_VSBIO.VSBIOInterface와 호환되는 순수 Python VSB 엔진."""
+
+    eSuccess = 0
+    eEndOfFile = 1
+    eError = 2
+    eBufferTooSmall = 3
+    eInvalidPayloadSize = 4
+
+    @staticmethod
+    def ReadVSBW(filename: str):
+        reader = _PurePythonVSBReader(filename)
+        if reader._init_error:
+            return None
+        return reader
+
+    @staticmethod
+    def ReadNextMessage(handle: _PurePythonVSBReader, buf: _PurePythonVSBMessageBuffer, _buf_size: int) -> tuple[int, int]:
+        return handle.read_next(buf)
+
+    @staticmethod
+    def GetErrorMessage(handle: _PurePythonVSBReader) -> str:
+        return handle.error_msg if handle is not None else ""
+
+    @staticmethod
+    def GetProgress(handle: _PurePythonVSBReader) -> int:
+        return handle.get_progress() if handle is not None else 0
+
+    @staticmethod
+    def ReadClose(handle: _PurePythonVSBReader):
+        if handle is not None:
+            handle.close()
+
+    @staticmethod
+    def WriteVSBW(filename: str):
+        try:
+            return _PurePythonVSBWriter(filename)
+        except Exception:
+            return None
+
+    @staticmethod
+    def WriteMessage(handle: _PurePythonVSBWriter, buf: _PurePythonVSBMessageBuffer, size: int) -> bool:
+        return handle.write_message(buf, size)
+
+    @staticmethod
+    def WriteClose(handle: _PurePythonVSBWriter):
+        if handle is not None:
+            handle.close()
+
+    @staticmethod
+    def VSBIOMalloc(n_bytes: int) -> _PurePythonVSBMessageBuffer:
+        return _PurePythonVSBMessageBuffer(n_bytes)
+
+    @staticmethod
+    def VSBIOFree(_buf):
+        pass
+
+    @staticmethod
+    def GetMsgTime(buf: _PurePythonVSBMessageBuffer) -> float:
+        hw_id = buf.TimeStampHardwareID
+        time_type = -1 if (hw_id & 0x80) else (hw_id & 0x7F)
+        if time_type == _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_NEORED_10NS:
+            return buf.TimeHardware2 * 429.4967296 + buf.TimeHardware * 0.000000010
+        if time_type == _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_NEORED_25NS:
+            return buf.TimeHardware2 * 107.3741824 + buf.TimeHardware * 0.000000025
+        if time_type == _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_NEORED_10US:
+            return buf.TimeHardware2 * 42949.67296 + buf.TimeHardware * 0.00001
+        if time_type == _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_NEOv6_VCAN:
+            return buf.TimeHardware2 * 0.065536 + buf.TimeHardware * 0.000001
+        if time_type == _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_NEOVI:
+            return buf.TimeHardware2 * 0.1048576 + buf.TimeHardware * 0.0000016
+        if time_type == _PurePythonVSBFlags.HARDWARE_TIMESTAMP_ID_DOUBLE_SEC:
+            return _VSB_DOUBLE_STRUCT.unpack(_VSB_II_STRUCT.pack(buf.TimeHardware, buf.TimeHardware2))[0]
+        return float(buf.TimeSystem) / 1000.0
+
+    @staticmethod
+    def GetByteFromData(buf: _PurePythonVSBMessageBuffer, idx: int) -> int:
+        if 0 <= idx < 8:
+            return buf.Data[idx]
+        if buf._edp_data and 0 <= idx < len(buf._edp_data):
+            return buf._edp_data[idx]
+        return 0
+
+    @staticmethod
+    def GetPayloadBytes(buf: _PurePythonVSBMessageBuffer, data_len: int) -> bytes:
+        if data_len <= 0:
+            return b""
+        edp = buf._edp_data
+        if edp:
+            if len(edp) >= data_len:
+                return edp[:data_len]
+            if data_len > 8 and len(edp) >= data_len - 8:
+                return bytes(buf.Data[:8]) + edp[: data_len - 8]
+        raw = bytes(buf.Data[: min(8, data_len)])
+        if len(raw) < data_len:
+            raw += b"\x00" * (data_len - len(raw))
+        return raw
+
+
 try:
     from ICS_VSBIO import VSBIOInterface as _vsbio
     from ICS_VSBIO import VSBIOFlags as _vsbflags
     HAS_VSB_LIB = True
+    VSB_BACKEND_NAME = "ICS-VSBIO"
 except ImportError:
-    _vsbio = None
-    _vsbflags = None
-    HAS_VSB_LIB = False
+    _vsbio = _PurePythonVSBIO()
+    _vsbflags = _PurePythonVSBFlags()
+    HAS_VSB_LIB = True
+    VSB_BACKEND_NAME = "내장 VSB 엔진(Pure Python)"
 
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QColor, QDragEnterEvent, QDropEvent
@@ -649,6 +1120,51 @@ def _natural_sort_key(path: str):
     return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", name)]
 
 
+def _find_files_in_dir(folder: str, ext: str) -> list[str]:
+    """지정 폴더 안의 특정 확장자 파일들을 자연 정렬 순서로 반환합니다."""
+    if not folder or not os.path.isdir(folder):
+        return []
+    target_ext = ext.lower()
+    found: list[str] = []
+    for entry in os.listdir(folder):
+        full_path = os.path.join(folder, entry)
+        if os.path.isfile(full_path) and entry.lower().endswith(target_ext):
+            found.append(os.path.abspath(full_path))
+    return sorted(found, key=_natural_sort_key)
+
+
+def _find_vsb_files_in_dir(folder: str) -> list[str]:
+    """지정 폴더 안의 모든 .vsb 파일을 자연 정렬 순서로 반환합니다."""
+    return _find_files_in_dir(folder, ".vsb")
+
+
+def _find_blf_files_in_dir(folder: str) -> list[str]:
+    """지정 폴더 안의 모든 .blf 파일을 자연 정렬 순서로 반환합니다."""
+    return _find_files_in_dir(folder, ".blf")
+
+
+def _next_merged_vsb_path(first_path: str) -> str:
+    """병합 기본 출력 경로를 생성합니다: <첫번째파일>_merged1.vsb, _merged2.vsb ..."""
+    abs_first = os.path.abspath(first_path)
+    d = os.path.dirname(abs_first)
+    raw_stem = os.path.splitext(os.path.basename(abs_first))[0]
+    base_stem = re.sub(r"_merged_?\d*$", "", raw_stem, flags=re.IGNORECASE) or raw_stem
+
+    max_idx = 0
+    if os.path.isdir(d):
+        for fname in os.listdir(d):
+            m = re.search(r"_merged(\d+)\.vsb$", fname, flags=re.IGNORECASE)
+            if m:
+                max_idx = max(max_idx, int(m.group(1)))
+
+    idx = max_idx + 1
+    cand = os.path.join(d, f"{base_stem}_merged{idx}.vsb")
+    while os.path.exists(cand):
+        idx += 1
+        cand = os.path.join(d, f"{base_stem}_merged{idx}.vsb")
+    return cand
+
+
 class VSBMergeWorker(QThread):
     progress = pyqtSignal(str, int)
     log_msg = pyqtSignal(str)
@@ -867,14 +1383,7 @@ class VSBMergeDialog(QDialog):
         self._out_edited = True
 
     def _default_output_path(self, first_path: str) -> str:
-        d = os.path.dirname(first_path)
-        stem = os.path.splitext(os.path.basename(first_path))[0]
-        cand = os.path.join(d, f"{stem}_merged.vsb")
-        idx = 2
-        while os.path.exists(cand):
-            cand = os.path.join(d, f"{stem}_merged_{idx}.vsb")
-            idx += 1
-        return cand
+        return _next_merged_vsb_path(first_path)
 
     def _existing_paths(self) -> list[str]:
         return [str(self.list_files.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.list_files.count())]
@@ -1465,36 +1974,49 @@ class CorePresetDialog(QDialog):
 class VSBToBLFWorker(QThread):
     progress = pyqtSignal(str, int)
     log_msg = pyqtSignal(str)
-    finished_ok = pyqtSignal(str, int, int, float)  # out_blf, written_cnt, skipped_cnt, out_mb
+    # out_blfs, total_written, total_skipped, total_out_mb, failed_items[(path, err)]
+    finished_ok = pyqtSignal(list, int, int, float, list)
     failed = pyqtSignal(str)
 
-    def __init__(self, vsb_path: str):
+    def __init__(self, vsb_paths: str | list[str], from_folder: bool = False):
         super().__init__()
-        self.vsb_path = vsb_path
+        if isinstance(vsb_paths, str):
+            self.vsb_paths = [os.path.abspath(vsb_paths)]
+        else:
+            self.vsb_paths = [os.path.abspath(p) for p in vsb_paths]
+        self.from_folder = from_folder
 
-    def run(self):
+    def _convert_single_vsb(
+        self,
+        vsb_abs: str,
+        file_idx: int,
+        total_files: int,
+        done_bytes: int,
+        src_bytes: int,
+        total_bytes: int,
+        is_batch: bool,
+    ) -> tuple[str, int, int, float]:
         handle = None
         buf = None
+        out_blf = os.path.splitext(vsb_abs)[0] + ".blf"
+        existed_before = os.path.exists(out_blf)
+        written_cnt = 0
         try:
-            if not HAS_CAN_LIBS:
-                raise RuntimeError(
-                    "python-can 패키지가 설치되어 있지 않습니다.\n"
-                    "터미널에서 'pip install python-can'을 실행해 주세요."
-                )
-            if not HAS_VSB_LIB:
-                raise RuntimeError(
-                    "ICS-VSBIO 패키지가 설치되어 있지 않습니다.\n"
-                    "터미널에서 'pip install ICS-VSBIO'를 실행해 주세요."
-                )
-
-            vsb_abs = os.path.abspath(self.vsb_path)
             if not os.path.isfile(vsb_abs):
                 raise RuntimeError(f"VSB 파일을 찾을 수 없습니다: {vsb_abs}")
 
-            out_blf = os.path.splitext(vsb_abs)[0] + ".blf"
             size_mb = os.path.getsize(vsb_abs) / 1024 / 1024
-            self.progress.emit("1단계: VSB 파일 열기 및 변환 준비 중...", 2)
-            self.log_msg.emit(f"\n[① VSB → BLF 변환 시작] {os.path.basename(vsb_abs)} ({size_mb:.2f} MB)")
+            src_name = os.path.basename(vsb_abs)
+            if is_batch:
+                start_pct = max(1, min(98, int((done_bytes / total_bytes) * 98)))
+                self.progress.emit(
+                    f"1단계: VSB → BLF 일괄 변환 중 ({file_idx}/{total_files}: {src_name})...",
+                    start_pct,
+                )
+                self.log_msg.emit(f"  [{file_idx}/{total_files}] 변환 시작: {src_name} ({size_mb:.2f} MB)")
+            else:
+                self.progress.emit("1단계: VSB 파일 열기 및 변환 준비 중...", 2)
+                self.log_msg.emit(f"\n[① VSB → BLF 변환 시작] {src_name} ({size_mb:.2f} MB)")
 
             handle = _vsbio.ReadVSBW(vsb_abs)
             if not handle:
@@ -1526,7 +2048,6 @@ class VSBToBLFWorker(QThread):
             can_net_ids = set(net_to_channel.keys())
             epoch_offset_sec = float(_vsbflags.ICS_EPOCH_OFFSET) / 1e9  # 2007-01-01 Unix epoch (1167609600.0)
 
-            written_cnt = 0
             skipped_cnt = 0
             total_read = 0
             last_pct = -1
@@ -1551,13 +2072,24 @@ class VSBToBLFWorker(QThread):
 
                     total_read += 1
                     if total_read % 10_000 == 0:
-                        pct = max(2, min(98, int(_vsbio.GetProgress(handle))))
-                        if pct != last_pct:
-                            last_pct = pct
-                            self.progress.emit(
-                                f"1단계: VSB → BLF 변환 중... ({written_cnt:,} 프레임, {pct}%)",
-                                pct,
-                            )
+                        file_pct = max(0, min(100, int(_vsbio.GetProgress(handle))))
+                        if is_batch:
+                            pct = int(((done_bytes + src_bytes * (file_pct / 100.0)) / total_bytes) * 98)
+                            pct = max(1, min(98, pct))
+                            if pct != last_pct:
+                                last_pct = pct
+                                self.progress.emit(
+                                    f"1단계: VSB → BLF 일괄 변환 중 ({file_idx}/{total_files}: {src_name})... ({written_cnt:,} 프레임, {pct}%)",
+                                    pct,
+                                )
+                        else:
+                            pct = max(2, min(98, file_pct))
+                            if pct != last_pct:
+                                last_pct = pct
+                                self.progress.emit(
+                                    f"1단계: VSB → BLF 변환 중... ({written_cnt:,} 프레임, {pct}%)",
+                                    pct,
+                                )
 
                     proto = int(buf.Protocol)
                     net_id = int(buf.NetworkID)
@@ -1590,6 +2122,8 @@ class VSBToBLFWorker(QThread):
 
                     if is_rtr or data_len == 0:
                         payload = b""
+                    elif hasattr(_vsbio, "GetPayloadBytes"):
+                        payload = _vsbio.GetPayloadBytes(buf, data_len)
                     elif not buf.ExtraDataPtrEnabled and data_len <= 8:
                         raw_arr = buf.Data
                         payload = bytes(raw_arr[i] for i in range(data_len))
@@ -1633,10 +2167,14 @@ class VSBToBLFWorker(QThread):
             self.log_msg.emit(
                 f"     (CAN 프레임 {written_cnt:,}개 변환, 비-CAN/제외 {skipped_cnt:,}개 | 채널: [{ch_str}], {out_mb:.2f} MB)"
             )
-            self.progress.emit("① VSB → BLF 변환 완료! 아래 2단계에 BLF 파일이 자동 입력되었습니다.", 100)
-            self.finished_ok.emit(out_blf, written_cnt, skipped_cnt, out_mb)
-        except Exception as e:
-            self.failed.emit(str(e))
+            return out_blf, written_cnt, skipped_cnt, out_mb
+        except Exception:
+            if written_cnt == 0 and not existed_before and os.path.isfile(out_blf):
+                try:
+                    os.remove(out_blf)
+                except Exception:
+                    pass
+            raise
         finally:
             if handle is not None:
                 try:
@@ -1649,18 +2187,330 @@ class VSBToBLFWorker(QThread):
                 except Exception:
                     pass
 
+    def run(self):
+        try:
+            if not HAS_CAN_LIBS:
+                raise RuntimeError(
+                    "python-can 패키지가 설치되어 있지 않습니다.\n"
+                    "터미널에서 'pip install python-can'을 실행해 주세요."
+                )
+            if not HAS_VSB_LIB:
+                raise RuntimeError(
+                    "ICS-VSBIO 패키지가 설치되어 있지 않습니다.\n"
+                    "터미널에서 'pip install ICS-VSBIO'를 실행해 주세요."
+                )
+            if not self.vsb_paths:
+                raise RuntimeError("변환할 VSB 파일이 없습니다.")
+
+            is_batch = self.from_folder or len(self.vsb_paths) > 1
+            file_sizes = [max(1, os.path.getsize(p)) if os.path.isfile(p) else 1 for p in self.vsb_paths]
+            total_bytes = sum(file_sizes)
+
+            if not is_batch:
+                out_blf, written_cnt, skipped_cnt, out_mb = self._convert_single_vsb(
+                    self.vsb_paths[0], 1, 1, 0, file_sizes[0], total_bytes, False
+                )
+                self.progress.emit("① VSB → BLF 변환 완료! 아래 2단계에 BLF 파일이 자동 입력되었습니다.", 100)
+                self.finished_ok.emit([out_blf], written_cnt, skipped_cnt, out_mb, [])
+                return
+
+            total_files = len(self.vsb_paths)
+            total_mb = total_bytes / 1024 / 1024
+            folder_dir = os.path.dirname(self.vsb_paths[0])
+            self.progress.emit(f"1단계: VSB 폴더 일괄 변환 준비 중... (총 {total_files}개)", 1)
+            self.log_msg.emit(
+                f"\n[① VSB 폴더 일괄 → BLF 변환 시작] {folder_dir} (총 {total_files}개 파일, {total_mb:.2f} MB)"
+            )
+
+            out_blfs: list[str] = []
+            failed_items: list[tuple[str, str]] = []
+            total_written = 0
+            total_skipped = 0
+            total_out_mb = 0.0
+            done_bytes = 0
+
+            for idx, src_path in enumerate(self.vsb_paths, start=1):
+                src_bytes = file_sizes[idx - 1]
+                try:
+                    out_blf, w_cnt, s_cnt, o_mb = self._convert_single_vsb(
+                        src_path, idx, total_files, done_bytes, src_bytes, total_bytes, True
+                    )
+                    out_blfs.append(out_blf)
+                    total_written += w_cnt
+                    total_skipped += s_cnt
+                    total_out_mb += o_mb
+                except Exception as exc:
+                    failed_items.append((src_path, str(exc)))
+                    self.log_msg.emit(f"  [오류] {os.path.basename(src_path)} 변환 실패: {exc}")
+                done_bytes += src_bytes
+
+            if not out_blfs:
+                err_lines = "\n".join(f"- {os.path.basename(p)}: {msg}" for p, msg in failed_items[:5])
+                raise RuntimeError(f"폴더 내 모든 VSB 파일 변환에 실패했습니다.\n{err_lines}")
+
+            self.log_msg.emit(
+                f"  => VSB 폴더 일괄 변환 완료: 성공 {len(out_blfs)}개 / 실패 {len(failed_items)}개 "
+                f"(총 CAN 프레임 {total_written:,}개, {total_out_mb:.2f} MB)"
+            )
+            if failed_items:
+                self.progress.emit(
+                    f"① VSB 폴더 일괄 변환 완료 (성공 {len(out_blfs)}개, 실패 {len(failed_items)}개)",
+                    100,
+                )
+            else:
+                self.progress.emit(
+                    f"① VSB 폴더 일괄 변환 완료! 총 {len(out_blfs)}개 BLF 저장 (2단계에 첫 번째 BLF 자동 입력)",
+                    100,
+                )
+            self.finished_ok.emit(out_blfs, total_written, total_skipped, total_out_mb, failed_items)
+        except Exception as e:
+            self.failed.emit(str(e))
+
 
 class BLFToCSVWorker(QThread):
     progress = pyqtSignal(str, int)
     log_msg = pyqtSignal(str)
-    finished_ok = pyqtSignal(str, int, int, float, int)  # out_csv, rows, cols, mb, err_cnt
+    # out_csvs, total_rows, last_cols, total_mb, total_err_cnt, failed_items[(path, err)]
+    finished_ok = pyqtSignal(list, int, int, float, int, list)
     failed = pyqtSignal(str)
 
-    def __init__(self, blf_path: str, dbc_paths: list[str], resample_mode: str):
+    def __init__(
+        self,
+        blf_paths: str | list[str],
+        dbc_paths: list[str],
+        resample_mode: str,
+        from_folder: bool = False,
+    ):
         super().__init__()
-        self.blf_path = blf_path
+        if isinstance(blf_paths, str):
+            self.blf_paths = [os.path.abspath(blf_paths)]
+        else:
+            self.blf_paths = [os.path.abspath(p) for p in blf_paths]
         self.dbc_paths = dbc_paths
         self.resample_mode = resample_mode
+        self.from_folder = from_folder
+
+    def _load_dbc_entries(self) -> list[dict]:
+        entries: list[dict] = []
+        for dpath in self.dbc_paths:
+            try:
+                db = cantools.database.load_file(dpath, strict=False)
+            except Exception as e:
+                self.log_msg.emit(f"  [경고] DBC 로드 실패({os.path.basename(dpath)}): {e}")
+                continue
+            msgs = [m for m in db.messages if m.name != "VECTOR__INDEPENDENT_SIG_MSG"]
+            msg_keys = {(m.frame_id, bool(m.is_extended_frame)) for m in msgs}
+            entries.append(
+                {
+                    "name": os.path.basename(dpath),
+                    "db": db,
+                    "total": len(msgs),
+                    "all_keys": msg_keys,
+                    "mtime": os.path.getmtime(dpath),
+                }
+            )
+        return entries
+
+    def _emit_step_progress(
+        self,
+        msg_text: str,
+        local_pct: float,
+        done_bytes: int,
+        src_bytes: int,
+        total_bytes: int,
+        is_batch: bool,
+    ):
+        if is_batch:
+            overall = int(((done_bytes + src_bytes * (max(0.0, min(100.0, local_pct)) / 100.0)) / max(1, total_bytes)) * 98)
+            pct = max(1, min(98, overall))
+        else:
+            pct = max(1, min(98, int(local_pct)))
+        self.progress.emit(msg_text, pct)
+
+    def _convert_single_blf(
+        self,
+        blf_path: str,
+        dbc_entries: list[dict],
+        file_idx: int,
+        total_files: int,
+        done_bytes: int,
+        src_bytes: int,
+        total_bytes: int,
+        is_batch: bool,
+    ) -> tuple[str, int, int, float, int]:
+        if not os.path.isfile(blf_path):
+            raise RuntimeError(f"BLF 파일을 찾을 수 없습니다: {blf_path}")
+
+        src_name = os.path.basename(blf_path)
+        size_mb = os.path.getsize(blf_path) / 1024 / 1024
+        prefix = f"2단계 ({file_idx}/{total_files}: {src_name}): " if is_batch else "2단계: "
+
+        self._emit_step_progress(f"{prefix}BLF 프레임 스캔 및 ID 분석 중...", 5, done_bytes, src_bytes, total_bytes, is_batch)
+        if is_batch:
+            self.log_msg.emit(f"\n  [{file_idx}/{total_files}] BLF → CSV 변환 시작: {src_name} ({size_mb:.2f} MB)")
+        else:
+            self.log_msg.emit(f"\n[② BLF → CSV 변환 시작] {src_name} ({size_mb:.2f} MB)")
+
+        all_ids = Counter()
+        channels = set()
+        total_frames = 0
+        t_min, t_max = None, None
+
+        with can.BLFReader(blf_path) as reader:
+            for msg in reader:
+                if msg.is_error_frame or msg.is_remote_frame:
+                    continue
+                total_frames += 1
+                all_ids[(msg.arbitration_id, bool(msg.is_extended_id))] += 1
+                if msg.channel is not None:
+                    channels.add(msg.channel)
+                if t_min is None or msg.timestamp < t_min:
+                    t_min = msg.timestamp
+                if t_max is None or msg.timestamp > t_max:
+                    t_max = msg.timestamp
+
+        if total_frames == 0:
+            raise RuntimeError("BLF 파일에 유효한 CAN 데이터 프레임이 없습니다.")
+
+        dur = (t_max - t_min) if (t_min is not None and t_max is not None) else 0.0
+        ch_str = ", ".join(str(c) for c in sorted(channels)) if channels else "-"
+        self.log_msg.emit(
+            f"  - 총 프레임: {total_frames:,}개 | 채널: [{ch_str}] | 고유 ID: {len(all_ids):,}개 | "
+            f"측정 시간: {dur:.1f}초 ({dur / 60:.1f}분)"
+        )
+        self._emit_step_progress(f"{prefix}DBC 파일 매칭 분석 중...", 22, done_bytes, src_bytes, total_bytes, is_batch)
+
+        dbc_stats = []
+        for ent in dbc_entries:
+            m_keys = ent["all_keys"] & all_ids.keys()
+            m_frames = sum(all_ids[k] for k in m_keys)
+            dbc_stats.append(
+                {
+                    "name": ent["name"],
+                    "db": ent["db"],
+                    "total": ent["total"],
+                    "keys": m_keys,
+                    "frames": m_frames,
+                    "mtime": ent["mtime"],
+                }
+            )
+
+        # 매칭 메시지 수 -> 매칭 프레임 수 -> 최신 수정시간 순으로 우선순위 정렬
+        dbc_stats.sort(key=lambda x: (len(x["keys"]), x["frames"], x["mtime"]), reverse=True)
+
+        selected = []
+        used_keys = set()
+        for item in dbc_stats:
+            if not item["keys"]:
+                self.log_msg.emit(f"  [제외-미매칭]  {item['name']} (0/{item['total']})")
+                continue
+            new_keys = item["keys"] - used_keys
+            overlap_cnt = len(item["keys"]) - len(new_keys)
+            if not new_keys:
+                self.log_msg.emit(f"  [제외-ID중복]  {item['name']} ({len(item['keys'])}/{item['total']} 모두 중복)")
+                continue
+            selected.append({**item, "active_keys": new_keys})
+            used_keys.update(new_keys)
+            active_frames = sum(all_ids[k] for k in new_keys)
+            if overlap_cnt > 0:
+                self.log_msg.emit(
+                    f"  [부분 적용]    {item['name']} (신규 {len(new_keys)}개 / 중복 {overlap_cnt}개 제외, {active_frames:,} 프레임)"
+                )
+            else:
+                self.log_msg.emit(
+                    f"  [적용 확정]    {item['name']} ({len(new_keys)}/{item['total']} 메시지, {active_frames:,} 프레임)"
+                )
+
+        if not selected:
+            raise RuntimeError("BLF 프레임 ID와 매칭되는 DBC 메시지가 없습니다.")
+
+        msg_lookup = {}
+        all_cols = []
+        seen_schema = set()
+        for item in selected:
+            for m in item["db"].messages:
+                if m.name == "VECTOR__INDEPENDENT_SIG_MSG":
+                    continue
+                k = (m.frame_id, bool(m.is_extended_frame))
+                if k in item["active_keys"]:
+                    msg_lookup[k] = m
+                    for s in m.signals:
+                        if s.name not in seen_schema:
+                            seen_schema.add(s.name)
+                            all_cols.append(s.name)
+
+        resample_sec = None if self.resample_mode == "raw" else float(self.resample_mode)
+        out_csv = os.path.splitext(blf_path)[0] + ".csv"
+
+        rows = []
+        t0 = t_min
+        cur_bucket = None
+        cur_state = {}
+        seen_data_cols = set()
+        decoded_cnt = 0
+        err_cnt = 0
+        scanned = 0
+        progress_step = max(10_000, total_frames // 50)
+
+        self._emit_step_progress(f"{prefix}CAN 메시지 디코딩 중...", 28, done_bytes, src_bytes, total_bytes, is_batch)
+        with can.BLFReader(blf_path) as reader:
+            for msg in reader:
+                if msg.is_error_frame or msg.is_remote_frame:
+                    continue
+                scanned += 1
+                if scanned % progress_step == 0:
+                    local_pct = 28 + (scanned / total_frames) * 60
+                    self._emit_step_progress(
+                        f"{prefix}디코딩 진행 중... ({scanned:,}/{total_frames:,}, {scanned / total_frames * 100:.0f}%)",
+                        local_pct,
+                        done_bytes,
+                        src_bytes,
+                        total_bytes,
+                        is_batch,
+                    )
+                if t0 is None:
+                    t0 = msg.timestamp
+                m_obj = msg_lookup.get((msg.arbitration_id, bool(msg.is_extended_id)))
+                if m_obj is None:
+                    continue
+                try:
+                    dec = m_obj.decode(msg.data, decode_choices=False, allow_truncated=True)
+                except Exception:
+                    err_cnt += 1
+                    continue
+
+                decoded_cnt += 1
+                seen_data_cols.update(dec.keys())
+                rel_t = max(0.0, msg.timestamp - t0)
+
+                if resample_sec is None:
+                    rows.append({"Time_s": round(rel_t, 6), **dec})
+                else:
+                    b = int(math.floor(rel_t / resample_sec))
+                    if cur_bucket is None:
+                        cur_bucket = b
+                    elif b > cur_bucket:
+                        rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
+                        cur_bucket = b
+                    cur_state.update(dec)
+
+        if resample_sec is not None and cur_bucket is not None and cur_state:
+            rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
+
+        if not rows:
+            raise RuntimeError("디코딩된 데이터가 없습니다. DBC와 BLF 파일의 호환성을 확인해 주세요.")
+
+        self._emit_step_progress(f"{prefix}CSV 파일 저장 중...", 92, done_bytes, src_bytes, total_bytes, is_batch)
+        active_cols = ["Time_s"] + [c for c in all_cols if c in seen_data_cols]
+        df = pd.DataFrame(rows, columns=active_cols)
+        df.to_csv(out_csv, index=False, encoding="utf-8-sig")
+
+        out_mb = os.path.getsize(out_csv) / 1024 / 1024
+        self.log_msg.emit(f"  => CSV 저장 완료: {out_csv}")
+        self.log_msg.emit(
+            f"     ({len(df):,}행 × {len(df.columns)}열, {out_mb:.2f} MB | 디코딩 {decoded_cnt:,}건, 오류 {err_cnt}건)"
+        )
+        return out_csv, len(df), len(df.columns), out_mb, err_cnt
 
     def run(self):
         try:
@@ -1669,178 +2519,76 @@ class BLFToCSVWorker(QThread):
                     "python-can 또는 cantools 패키지가 설치되어 있지 않습니다.\n"
                     "터미널에서 'pip install python-can cantools'를 실행해 주세요."
                 )
+            if not self.blf_paths:
+                raise RuntimeError("변환할 BLF 파일이 없습니다.")
 
-            self.progress.emit("1단계: BLF 프레임 스캔 및 ID 분석 중...", 5)
-            size_mb = os.path.getsize(self.blf_path) / 1024 / 1024
-            self.log_msg.emit(f"\n[① BLF → CSV 변환 시작] {os.path.basename(self.blf_path)} ({size_mb:.2f} MB)")
+            dbc_entries = self._load_dbc_entries()
+            if not dbc_entries:
+                raise RuntimeError("유효한 DBC 파일을 로드하지 못했습니다.")
 
-            all_ids = Counter()
-            channels = set()
-            total_frames = 0
-            t_min, t_max = None, None
+            is_batch = self.from_folder or len(self.blf_paths) > 1
+            file_sizes = [max(1, os.path.getsize(p)) if os.path.isfile(p) else 1 for p in self.blf_paths]
+            total_bytes = sum(file_sizes)
 
-            with can.BLFReader(self.blf_path) as reader:
-                for msg in reader:
-                    if msg.is_error_frame or msg.is_remote_frame:
-                        continue
-                    total_frames += 1
-                    all_ids[(msg.arbitration_id, bool(msg.is_extended_id))] += 1
-                    if msg.channel is not None:
-                        channels.add(msg.channel)
-                    if t_min is None or msg.timestamp < t_min:
-                        t_min = msg.timestamp
-                    if t_max is None or msg.timestamp > t_max:
-                        t_max = msg.timestamp
-
-            if total_frames == 0:
-                raise RuntimeError("BLF 파일에 유효한 CAN 데이터 프레임이 없습니다.")
-
-            dur = (t_max - t_min) if (t_min is not None and t_max is not None) else 0.0
-            ch_str = ", ".join(str(c) for c in sorted(channels)) if channels else "-"
-            self.log_msg.emit(
-                f"  - 총 프레임: {total_frames:,}개 | 채널: [{ch_str}] | 고유 ID: {len(all_ids):,}개 | "
-                f"측정 시간: {dur:.1f}초 ({dur / 60:.1f}분)"
-            )
-            self.progress.emit("1단계: DBC 파일 매칭 분석 중...", 22)
-
-            dbc_stats = []
-            for dpath in self.dbc_paths:
-                try:
-                    db = cantools.database.load_file(dpath, strict=False)
-                except Exception as e:
-                    self.log_msg.emit(f"  [경고] DBC 로드 실패({os.path.basename(dpath)}): {e}")
-                    continue
-                msgs = [m for m in db.messages if m.name != "VECTOR__INDEPENDENT_SIG_MSG"]
-                m_keys = {
-                    (m.frame_id, bool(m.is_extended_frame))
-                    for m in msgs
-                    if (m.frame_id, bool(m.is_extended_frame)) in all_ids
-                }
-                m_frames = sum(all_ids[k] for k in m_keys)
-                dbc_stats.append(
-                    {
-                        "name": os.path.basename(dpath),
-                        "db": db,
-                        "total": len(msgs),
-                        "keys": m_keys,
-                        "frames": m_frames,
-                        "mtime": os.path.getmtime(dpath),
-                    }
+            if not is_batch:
+                out_csv, row_cnt, col_cnt, out_mb, err_cnt = self._convert_single_blf(
+                    self.blf_paths[0], dbc_entries, 1, 1, 0, file_sizes[0], total_bytes, False
                 )
+                self.progress.emit("② CSV 변환 완료! 아래에서 차량 데이터를 선택해 엑셀·그래프를 생성하세요.", 100)
+                self.finished_ok.emit([out_csv], row_cnt, col_cnt, out_mb, err_cnt, [])
+                return
 
-            # 매칭 메시지 수 -> 매칭 프레임 수 -> 최신 수정시간 순으로 우선순위 정렬
-            dbc_stats.sort(key=lambda x: (len(x["keys"]), x["frames"], x["mtime"]), reverse=True)
-
-            selected = []
-            used_keys = set()
-            for item in dbc_stats:
-                if not item["keys"]:
-                    self.log_msg.emit(f"  [제외-미매칭]  {item['name']} (0/{item['total']})")
-                    continue
-                new_keys = item["keys"] - used_keys
-                overlap_cnt = len(item["keys"]) - len(new_keys)
-                if not new_keys:
-                    self.log_msg.emit(f"  [제외-ID중복]  {item['name']} ({len(item['keys'])}/{item['total']} 모두 중복)")
-                    continue
-                selected.append({**item, "active_keys": new_keys})
-                used_keys.update(new_keys)
-                active_frames = sum(all_ids[k] for k in new_keys)
-                if overlap_cnt > 0:
-                    self.log_msg.emit(
-                        f"  [부분 적용]    {item['name']} (신규 {len(new_keys)}개 / 중복 {overlap_cnt}개 제외, {active_frames:,} 프레임)"
-                    )
-                else:
-                    self.log_msg.emit(
-                        f"  [적용 확정]    {item['name']} ({len(new_keys)}/{item['total']} 메시지, {active_frames:,} 프레임)"
-                    )
-
-            if not selected:
-                raise RuntimeError("BLF 프레임 ID와 매칭되는 DBC 메시지가 없습니다.")
-
-            msg_lookup = {}
-            all_cols = []
-            seen_schema = set()
-            for item in selected:
-                for m in item["db"].messages:
-                    if m.name == "VECTOR__INDEPENDENT_SIG_MSG":
-                        continue
-                    k = (m.frame_id, bool(m.is_extended_frame))
-                    if k in item["active_keys"]:
-                        msg_lookup[k] = m
-                        for s in m.signals:
-                            if s.name not in seen_schema:
-                                seen_schema.add(s.name)
-                                all_cols.append(s.name)
-
-            resample_sec = None if self.resample_mode == "raw" else float(self.resample_mode)
-            out_csv = os.path.splitext(self.blf_path)[0] + ".csv"
-
-            rows = []
-            t0 = t_min
-            cur_bucket = None
-            cur_state = {}
-            seen_data_cols = set()
-            decoded_cnt = 0
-            err_cnt = 0
-            scanned = 0
-            progress_step = max(10_000, total_frames // 50)
-
-            self.progress.emit("1단계: CAN 메시지 디코딩 중...", 28)
-            with can.BLFReader(self.blf_path) as reader:
-                for msg in reader:
-                    if msg.is_error_frame or msg.is_remote_frame:
-                        continue
-                    scanned += 1
-                    if scanned % progress_step == 0:
-                        pct = 28 + int((scanned / total_frames) * 60)
-                        self.progress.emit(
-                            f"1단계: 디코딩 진행 중... ({scanned:,}/{total_frames:,}, {scanned / total_frames * 100:.0f}%)",
-                            pct,
-                        )
-                    if t0 is None:
-                        t0 = msg.timestamp
-                    m_obj = msg_lookup.get((msg.arbitration_id, bool(msg.is_extended_id)))
-                    if m_obj is None:
-                        continue
-                    try:
-                        dec = m_obj.decode(msg.data, decode_choices=False, allow_truncated=True)
-                    except Exception:
-                        err_cnt += 1
-                        continue
-
-                    decoded_cnt += 1
-                    seen_data_cols.update(dec.keys())
-                    rel_t = max(0.0, msg.timestamp - t0)
-
-                    if resample_sec is None:
-                        rows.append({"Time_s": round(rel_t, 6), **dec})
-                    else:
-                        b = int(math.floor(rel_t / resample_sec))
-                        if cur_bucket is None:
-                            cur_bucket = b
-                        elif b > cur_bucket:
-                            rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
-                            cur_bucket = b
-                        cur_state.update(dec)
-
-            if resample_sec is not None and cur_bucket is not None and cur_state:
-                rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
-
-            if not rows:
-                raise RuntimeError("디코딩된 데이터가 없습니다. DBC와 BLF 파일의 호환성을 확인해 주세요.")
-
-            self.progress.emit("1단계: CSV 파일 저장 중...", 92)
-            active_cols = ["Time_s"] + [c for c in all_cols if c in seen_data_cols]
-            df = pd.DataFrame(rows, columns=active_cols)
-            df.to_csv(out_csv, index=False, encoding="utf-8-sig")
-
-            out_mb = os.path.getsize(out_csv) / 1024 / 1024
-            self.log_msg.emit(f"  => CSV 저장 완료: {out_csv}")
+            total_files = len(self.blf_paths)
+            total_mb = total_bytes / 1024 / 1024
+            folder_dir = os.path.dirname(self.blf_paths[0])
+            self.progress.emit(f"2단계: BLF 폴더 일괄 변환 준비 중... (총 {total_files}개)", 1)
             self.log_msg.emit(
-                f"     ({len(df):,}행 × {len(df.columns)}열, {out_mb:.2f} MB | 디코딩 {decoded_cnt:,}건, 오류 {err_cnt}건)"
+                f"\n[② BLF 폴더 일괄 → CSV 변환 시작] {folder_dir} (총 {total_files}개 파일, {total_mb:.2f} MB)"
             )
-            self.progress.emit("① CSV 변환 완료! 아래에서 차량 데이터를 선택해 엑셀·그래프를 생성하세요.", 100)
-            self.finished_ok.emit(out_csv, len(df), len(df.columns), out_mb, err_cnt)
+
+            out_csvs: list[str] = []
+            failed_items: list[tuple[str, str]] = []
+            total_rows = 0
+            last_cols = 0
+            total_out_mb = 0.0
+            total_err = 0
+            done_bytes = 0
+
+            for idx, src_path in enumerate(self.blf_paths, start=1):
+                src_bytes = file_sizes[idx - 1]
+                try:
+                    out_csv, r_cnt, c_cnt, o_mb, e_cnt = self._convert_single_blf(
+                        src_path, dbc_entries, idx, total_files, done_bytes, src_bytes, total_bytes, True
+                    )
+                    out_csvs.append(out_csv)
+                    total_rows += r_cnt
+                    last_cols = c_cnt
+                    total_out_mb += o_mb
+                    total_err += e_cnt
+                except Exception as exc:
+                    failed_items.append((src_path, str(exc)))
+                    self.log_msg.emit(f"  [오류] {os.path.basename(src_path)} 변환 실패: {exc}")
+                done_bytes += src_bytes
+
+            if not out_csvs:
+                err_lines = "\n".join(f"- {os.path.basename(p)}: {msg}" for p, msg in failed_items[:5])
+                raise RuntimeError(f"폴더 내 모든 BLF 파일 변환에 실패했습니다.\n{err_lines}")
+
+            self.log_msg.emit(
+                f"  => BLF 폴더 일괄 변환 완료: 성공 {len(out_csvs)}개 / 실패 {len(failed_items)}개 "
+                f"(총 {total_rows:,}행, {total_out_mb:.2f} MB)"
+            )
+            if failed_items:
+                self.progress.emit(
+                    f"② BLF 폴더 일괄 변환 완료 (성공 {len(out_csvs)}개, 실패 {len(failed_items)}개)",
+                    100,
+                )
+            else:
+                self.progress.emit(
+                    f"② BLF 폴더 일괄 변환 완료! 총 {len(out_csvs)}개 CSV 저장 (3단계에 첫 번째 CSV 자동 연결)",
+                    100,
+                )
+            self.finished_ok.emit(out_csvs, total_rows, last_cols, total_out_mb, total_err, failed_items)
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -2545,13 +3293,18 @@ class BLFAnalyzerWindow(QMainWindow):
         step0_group = QGroupBox(" 1단계: VSB → BLF 변환 (결과 BLF는 VSB와 동일 폴더·동일 이름으로 저장) ")
         s0_lay = QHBoxLayout(step0_group)
         s0_lay.setSpacing(8)
-        s0_lay.addWidget(QLabel("VSB 파일:"))
+        s0_lay.addWidget(QLabel("VSB 파일/폴더:"))
         self.ed_vsb = QLineEdit()
-        self.ed_vsb.setPlaceholderText("변환할 .vsb 파일을 선택하세요...")
+        self.ed_vsb.setPlaceholderText("변환할 .vsb 파일 또는 .vsb 파일들이 들어있는 폴더를 선택하세요...")
         s0_lay.addWidget(self.ed_vsb, 1)
         self.btn_browse_vsb = QPushButton("VSB 찾기")
+        self.btn_browse_vsb.setToolTip("단일 .vsb 파일을 선택합니다 (해당 파일만 BLF로 변환)")
         self.btn_browse_vsb.clicked.connect(self._browse_vsb)
         s0_lay.addWidget(self.btn_browse_vsb)
+        self.btn_browse_vsb_dir = QPushButton("폴더 찾기")
+        self.btn_browse_vsb_dir.setToolTip(".vsb 파일들이 들어있는 폴더를 선택합니다 (폴더 내 모든 .vsb 파일을 순서대로 BLF 변환)")
+        self.btn_browse_vsb_dir.clicked.connect(self._browse_vsb_dir)
+        s0_lay.addWidget(self.btn_browse_vsb_dir)
         self.btn_merge_vsb = QPushButton("파일 병합")
         self.btn_merge_vsb.setToolTip("여러 개의 .vsb 파일을 하나의 .vsb 파일로 병합합니다 (저장 후 1단계 칸에 자동 입력)")
         self.btn_merge_vsb.clicked.connect(self._merge_vsb_files)
@@ -2569,21 +3322,26 @@ class BLFAnalyzerWindow(QMainWindow):
         s1_grid = QGridLayout(step1_group)
         s1_grid.setSpacing(8)
 
-        s1_grid.addWidget(QLabel("BLF 파일:"), 0, 0)
+        s1_grid.addWidget(QLabel("BLF 파일/폴더:"), 0, 0)
         self.ed_blf = QLineEdit()
-        self.ed_blf.setPlaceholderText("① VSB 변환 후 자동 입력되거나 변환할 .blf 파일을 선택하세요...")
+        self.ed_blf.setPlaceholderText("① VSB 변환 후 자동 입력되거나 변환할 .blf 파일 또는 폴더를 선택하세요...")
         s1_grid.addWidget(self.ed_blf, 0, 1)
         self.btn_browse_blf = QPushButton("BLF 찾기")
+        self.btn_browse_blf.setToolTip("단일 .blf 파일을 선택합니다 (해당 파일만 CSV로 변환)")
         self.btn_browse_blf.clicked.connect(self._browse_blf)
         s1_grid.addWidget(self.btn_browse_blf, 0, 2)
+        self.btn_browse_blf_dir = QPushButton("폴더 찾기")
+        self.btn_browse_blf_dir.setToolTip(".blf 파일들이 들어있는 폴더를 선택합니다 (폴더 내 모든 .blf 파일을 순서대로 CSV 변환)")
+        self.btn_browse_blf_dir.clicked.connect(self._browse_blf_dir)
+        s1_grid.addWidget(self.btn_browse_blf_dir, 0, 3)
 
         s1_grid.addWidget(QLabel("DBC 폴더:"), 1, 0)
         self.ed_dbc = QLineEdit()
         self.ed_dbc.setPlaceholderText(".dbc 파일들이 들어있는 폴더를 선택하세요 (BLF 선택 시 자동 탐색)")
-        s1_grid.addWidget(self.ed_dbc, 1, 1)
+        s1_grid.addWidget(self.ed_dbc, 1, 1, 1, 2)
         self.btn_browse_dbc = QPushButton("폴더 찾기")
         self.btn_browse_dbc.clicked.connect(self._browse_dbc_dir)
-        s1_grid.addWidget(self.btn_browse_dbc, 1, 2)
+        s1_grid.addWidget(self.btn_browse_dbc, 1, 3)
 
         opt1_lay = QHBoxLayout()
         opt1_lay.addWidget(QLabel("CSV 시간 간격:"))
@@ -2610,7 +3368,7 @@ class BLFAnalyzerWindow(QMainWindow):
         self.btn_run_csv.clicked.connect(self._run_step1_csv)
         opt1_lay.addWidget(self.btn_run_csv)
 
-        s1_grid.addLayout(opt1_lay, 2, 0, 1, 3)
+        s1_grid.addLayout(opt1_lay, 2, 0, 1, 4)
         b_lay.addWidget(step1_group)
 
         # 3. 메인 스플리터 (좌: ③ CSV 차량 데이터 선택 / 우: 그래프·요약·로그 뷰어)
@@ -2971,8 +3729,8 @@ class BLFAnalyzerWindow(QMainWindow):
 
         # 작업 중 잠금 대상 위젯
         self._lockable_widgets = [
-            self.ed_vsb, self.btn_browse_vsb, self.btn_merge_vsb, self.btn_run_blf,
-            self.ed_blf, self.btn_browse_blf,
+            self.ed_vsb, self.btn_browse_vsb, self.btn_browse_vsb_dir, self.btn_merge_vsb, self.btn_run_blf,
+            self.ed_blf, self.btn_browse_blf, self.btn_browse_blf_dir,
             self.ed_dbc, self.btn_browse_dbc,
             self.rb_100ms, self.rb_500ms, self.rb_1s, self.rb_raw,
             self.btn_run_csv,
@@ -3106,16 +3864,64 @@ class BLFAnalyzerWindow(QMainWindow):
                 self.set_status("CSV 파일이 로드되었습니다. 원하는 차량 데이터를 선택하고 [③ 엑셀 생성 + 그래프 그리기]를 눌러주세요.", 0)
                 handled = True
             elif os.path.isdir(ap):
-                self.ed_dbc.setText(ap)
-                cnt = len(glob.glob(os.path.join(ap, "*.dbc")))
-                self.log(f"[드래그 입력] DBC 폴더: {ap} (.dbc {cnt}개)")
-                if self.list_signals.count() > 0:
-                    self._ensure_dbc_units_loaded()
-                    self._refresh_list_labels()
-                handled = True
+                vsb_files = _find_vsb_files_in_dir(ap)
+                blf_files = _find_blf_files_in_dir(ap)
+                dbc_cnt = len(glob.glob(os.path.join(ap, "*.dbc")))
+                if vsb_files:
+                    self._set_vsb_dir(ap)
+                    self.log(f"[드래그 입력] VSB 폴더: {ap} (.vsb {len(vsb_files)}개)")
+                    self.set_status(
+                        f"VSB 폴더가 입력되었습니다 (.vsb {len(vsb_files)}개). [① VSB → BLF 변환 실행] 버튼을 눌러주세요.",
+                        0,
+                    )
+                    handled = True
+                if blf_files:
+                    self._set_blf_dir(ap)
+                    self.log(f"[드래그 입력] BLF 폴더: {ap} (.blf {len(blf_files)}개)")
+                    if not vsb_files:
+                        self.set_status(
+                            f"BLF 폴더가 입력되었습니다 (.blf {len(blf_files)}개). [② BLF → CSV 변환 실행] 버튼을 눌러주세요.",
+                            0,
+                        )
+                    handled = True
+                if dbc_cnt > 0 or (not vsb_files and not blf_files):
+                    self.ed_dbc.setText(ap)
+                    self.log(f"[드래그 입력] DBC 폴더: {ap} (.dbc {dbc_cnt}개)")
+                    if self.list_signals.count() > 0:
+                        self._ensure_dbc_units_loaded()
+                        self._refresh_list_labels()
+                    handled = True
 
         if not handled:
-            QMessageBox.warning(self, "파일 형식 확인", ".vsb 파일, .blf 파일, .csv 파일 또는 DBC 폴더를 선택해 주세요.")
+            QMessageBox.warning(self, "파일 형식 확인", ".vsb 파일/폴더, .blf 파일/폴더, .csv 파일 또는 DBC 폴더를 선택해 주세요.")
+
+    def _dir_from_edit(self, line_edit: QLineEdit) -> str:
+        cur = line_edit.text().strip()
+        if cur:
+            if os.path.isdir(cur):
+                return cur
+            parent = os.path.dirname(cur)
+            if os.path.isdir(parent):
+                return parent
+        return self.script_dir
+
+    def _vsb_start_dir(self) -> str:
+        return self._dir_from_edit(self.ed_vsb)
+
+    def _blf_start_dir(self) -> str:
+        return self._dir_from_edit(self.ed_blf)
+
+    def _auto_detect_dbc_for_dir(self, base_dir: str):
+        for cand in [
+            os.path.join(base_dir, "DBC"),
+            os.path.join(os.path.dirname(base_dir), "DBC"),
+            base_dir,
+            os.path.join(self.script_dir, "DBC"),
+            self.script_dir,
+        ]:
+            if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
+                self.ed_dbc.setText(os.path.abspath(cand))
+                break
 
     def _set_vsb(self, vsb_path: str):
         self.ed_vsb.setText(vsb_path)
@@ -3129,16 +3935,16 @@ class BLFAnalyzerWindow(QMainWindow):
             self.ed_csv.clear()
             self.xlsx_path = ""
             self.btn_open_xlsx.setEnabled(False)
-            for cand in [
-                os.path.join(vsb_dir, "DBC"),
-                os.path.join(os.path.dirname(vsb_dir), "DBC"),
-                vsb_dir,
-                os.path.join(self.script_dir, "DBC"),
-                self.script_dir,
-            ]:
-                if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
-                    self.ed_dbc.setText(os.path.abspath(cand))
-                    break
+            self._auto_detect_dbc_for_dir(vsb_dir)
+
+    def _set_vsb_dir(self, vsb_dir: str) -> list[str]:
+        self.ed_vsb.setText(vsb_dir)
+        self.ed_blf.clear()
+        self.ed_csv.clear()
+        self.xlsx_path = ""
+        self.btn_open_xlsx.setEnabled(False)
+        self._auto_detect_dbc_for_dir(vsb_dir)
+        return _find_vsb_files_in_dir(vsb_dir)
 
     def _set_blf(self, blf_path: str):
         self.ed_blf.setText(blf_path)
@@ -3166,6 +3972,14 @@ class BLFAnalyzerWindow(QMainWindow):
         else:
             self.ed_csv.clear()
 
+    def _set_blf_dir(self, blf_dir: str) -> list[str]:
+        self.ed_blf.setText(blf_dir)
+        self.ed_csv.clear()
+        self.xlsx_path = ""
+        self.btn_open_xlsx.setEnabled(False)
+        self._auto_detect_dbc_for_dir(blf_dir)
+        return _find_blf_files_in_dir(blf_dir)
+
     def _set_csv(self, csv_path: str, load_cols: bool = True):
         self.ed_csv.setText(csv_path)
         self.xlsx_path = os.path.splitext(csv_path)[0] + ".xlsx"
@@ -3174,7 +3988,7 @@ class BLFAnalyzerWindow(QMainWindow):
             self._load_csv_columns(csv_path)
 
     def _browse_vsb(self):
-        start_dir = os.path.dirname(self.ed_vsb.text()) if self.ed_vsb.text() else self.script_dir
+        start_dir = self._vsb_start_dir()
         p, _ = QFileDialog.getOpenFileName(self, "VSB 파일 선택", start_dir, "Vehicle Spy VSB 파일 (*.vsb);;모든 파일 (*.*)")
         if p:
             ap = os.path.abspath(p)
@@ -3182,13 +3996,52 @@ class BLFAnalyzerWindow(QMainWindow):
             self.log(f"[파일 선택] VSB: {ap}")
             self.set_status("VSB 파일이 선택되었습니다. [① VSB → BLF 변환 실행] 버튼을 눌러주세요.", 0)
 
+    def _browse_vsb_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "VSB 파일이 들어있는 폴더 선택", self._vsb_start_dir())
+        if not d:
+            return
+        ad = os.path.abspath(d)
+        vsb_files = _find_vsb_files_in_dir(ad)
+        if not vsb_files:
+            QMessageBox.warning(self, "VSB 없음", f"선택한 폴더에 .vsb 파일이 없습니다:\n{ad}")
+            return
+        self._set_vsb_dir(ad)
+        preview = ", ".join(os.path.basename(p) for p in vsb_files[:5])
+        if len(vsb_files) > 5:
+            preview += f" 외 {len(vsb_files) - 5}개"
+        self.log(f"[폴더 선택] VSB 폴더: {ad} (.vsb {len(vsb_files)}개: {preview})")
+        self.set_status(
+            f"VSB 폴더가 선택되었습니다 (.vsb {len(vsb_files)}개). [① VSB → BLF 변환 실행] 버튼을 눌러주세요.",
+            0,
+        )
+
     def _browse_blf(self):
-        start_dir = os.path.dirname(self.ed_blf.text()) if self.ed_blf.text() else self.script_dir
+        start_dir = self._blf_start_dir()
         p, _ = QFileDialog.getOpenFileName(self, "BLF 파일 선택", start_dir, "CAN BLF 파일 (*.blf);;모든 파일 (*.*)")
         if p:
-            self._set_blf(os.path.abspath(p))
-            self.log(f"[파일 선택] BLF: {os.path.abspath(p)}")
+            ap = os.path.abspath(p)
+            self._set_blf(ap)
+            self.log(f"[파일 선택] BLF: {ap}")
             self.set_status("BLF 파일이 선택되었습니다. [② BLF → CSV 변환 실행] 버튼을 눌러주세요.", 0)
+
+    def _browse_blf_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "BLF 파일이 들어있는 폴더 선택", self._blf_start_dir())
+        if not d:
+            return
+        ad = os.path.abspath(d)
+        blf_files = _find_blf_files_in_dir(ad)
+        if not blf_files:
+            QMessageBox.warning(self, "BLF 없음", f"선택한 폴더에 .blf 파일이 없습니다:\n{ad}")
+            return
+        self._set_blf_dir(ad)
+        preview = ", ".join(os.path.basename(p) for p in blf_files[:5])
+        if len(blf_files) > 5:
+            preview += f" 외 {len(blf_files) - 5}개"
+        self.log(f"[폴더 선택] BLF 폴더: {ad} (.blf {len(blf_files)}개: {preview})")
+        self.set_status(
+            f"BLF 폴더가 선택되었습니다 (.blf {len(blf_files)}개). [② BLF → CSV 변환 실행] 버튼을 눌러주세요.",
+            0,
+        )
 
     def _browse_dbc_dir(self):
         d = QFileDialog.getExistingDirectory(self, "DBC 파일이 들어있는 폴더 선택", self.ed_dbc.text() or self.script_dir)
@@ -3477,7 +4330,7 @@ class BLFAnalyzerWindow(QMainWindow):
     def _merge_vsb_files(self):
         if self._worker and self._worker.isRunning():
             return
-        start_dir = os.path.dirname(self.ed_vsb.text()) if self.ed_vsb.text().strip() else self.script_dir
+        start_dir = self._vsb_start_dir()
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "병합할 VSB 파일 선택 (2개 이상)",
@@ -3511,34 +4364,67 @@ class BLFAnalyzerWindow(QMainWindow):
     def _run_step0_blf(self):
         if self._worker and self._worker.isRunning():
             return
-        vsb_path = self.ed_vsb.text().strip()
-        if not vsb_path or not os.path.isfile(vsb_path):
-            QMessageBox.warning(self, "파일 확인", "변환할 .vsb 파일을 먼저 선택해 주세요.")
+        vsb_target = self.ed_vsb.text().strip()
+        if not vsb_target:
+            QMessageBox.warning(self, "경로 확인", "변환할 .vsb 파일 또는 .vsb 폴더를 먼저 선택해 주세요.")
+            return
+
+        if os.path.isdir(vsb_target):
+            vsb_files = _find_vsb_files_in_dir(vsb_target)
+            if not vsb_files:
+                QMessageBox.warning(self, "VSB 없음", f"선택한 폴더에 .vsb 파일이 없습니다:\n{vsb_target}")
+                return
+            self._step0_is_batch = True
+            worker = VSBToBLFWorker(vsb_files, from_folder=True)
+        elif os.path.isfile(vsb_target):
+            self._step0_is_batch = False
+            worker = VSBToBLFWorker(vsb_target, from_folder=False)
+        else:
+            QMessageBox.warning(self, "경로 확인", "선택한 .vsb 파일 또는 폴더를 찾을 수 없습니다.")
             return
 
         self.tabs.setCurrentIndex(2)  # 실행 로그 탭 표시
         self.set_busy(True)
-        self._worker = VSBToBLFWorker(vsb_path)
+        self._worker = worker
         self._worker.progress.connect(self.set_status)
         self._worker.log_msg.connect(self.log)
         self._worker.finished_ok.connect(self._on_step0_done)
         self._worker.failed.connect(self._on_worker_error)
         self._worker.start()
 
-    def _on_step0_done(self, out_blf: str, _written: int, _skipped: int, _out_mb: float):
+    def _on_step0_done(self, out_blfs: list, _written: int, _skipped: int, _out_mb: float, failed_items: list):
         self.set_busy(False)
-        self._set_blf(out_blf)
-        self.show_toast("BLF 파일로 변환 완료", 3000)
+        is_batch = getattr(self, "_step0_is_batch", False) or len(out_blfs) > 1 or bool(failed_items)
+        if out_blfs:
+            if is_batch:
+                self._set_blf_dir(os.path.dirname(out_blfs[0]))
+            else:
+                self._set_blf(out_blfs[0])
+        if is_batch:
+            if failed_items:
+                fail_preview = "\n".join(f"- {os.path.basename(p)}: {msg}" for p, msg in failed_items[:10])
+                if len(failed_items) > 10:
+                    fail_preview += f"\n... 외 {len(failed_items) - 10}개"
+                QMessageBox.warning(
+                    self,
+                    "일부 파일 변환 실패",
+                    f"총 {len(out_blfs) + len(failed_items)}개 중 {len(out_blfs)}개 변환 완료, "
+                    f"{len(failed_items)}개 실패했습니다.\n\n[실패 목록]\n{fail_preview}",
+                )
+            else:
+                self.show_toast(f"VSB {len(out_blfs)}개 파일 → BLF 일괄 변환 완료", 3500)
+        else:
+            self.show_toast("BLF 파일로 변환 완료", 3000)
 
     # ---------- ② BLF -> CSV 실행 ----------
     def _run_step1_csv(self):
         if self._worker and self._worker.isRunning():
             return
-        blf_path = self.ed_blf.text().strip()
+        blf_target = self.ed_blf.text().strip()
         dbc_dir = self.ed_dbc.text().strip()
 
-        if not blf_path or not os.path.isfile(blf_path):
-            QMessageBox.warning(self, "파일 확인", "변환할 .blf 파일을 먼저 선택해 주세요.")
+        if not blf_target:
+            QMessageBox.warning(self, "경로 확인", "변환할 .blf 파일 또는 .blf 폴더를 먼저 선택해 주세요.")
             return
         if not dbc_dir or not os.path.isdir(dbc_dir):
             QMessageBox.warning(self, "폴더 확인", ".dbc 파일이 들어있는 폴더를 선택해 주세요.")
@@ -3558,19 +4444,49 @@ class BLFAnalyzerWindow(QMainWindow):
         else:
             r_mode = "raw"
 
+        if os.path.isdir(blf_target):
+            blf_files = _find_blf_files_in_dir(blf_target)
+            if not blf_files:
+                QMessageBox.warning(self, "BLF 없음", f"선택한 폴더에 .blf 파일이 없습니다:\n{blf_target}")
+                return
+            self._step1_is_batch = True
+            worker = BLFToCSVWorker(blf_files, dbc_paths, r_mode, from_folder=True)
+        elif os.path.isfile(blf_target):
+            self._step1_is_batch = False
+            worker = BLFToCSVWorker(blf_target, dbc_paths, r_mode, from_folder=False)
+        else:
+            QMessageBox.warning(self, "경로 확인", "선택한 .blf 파일 또는 폴더를 찾을 수 없습니다.")
+            return
+
         self.tabs.setCurrentIndex(2)  # 실행 로그 탭 표시
         self.set_busy(True)
-        self._worker = BLFToCSVWorker(blf_path, dbc_paths, r_mode)
+        self._worker = worker
         self._worker.progress.connect(self.set_status)
         self._worker.log_msg.connect(self.log)
         self._worker.finished_ok.connect(self._on_step1_done)
         self._worker.failed.connect(self._on_worker_error)
         self._worker.start()
 
-    def _on_step1_done(self, out_csv: str, rows: int, cols: int, out_mb: float, err_cnt: int):
+    def _on_step1_done(self, out_csvs: list, _rows: int, _cols: int, _out_mb: float, _err_cnt: int, failed_items: list):
         self.set_busy(False)
-        self._set_csv(out_csv, load_cols=True)
-        self.show_toast("CSV 파일로 변환 완료", 3000)
+        if out_csvs:
+            self._set_csv(out_csvs[0], load_cols=True)
+        is_batch = getattr(self, "_step1_is_batch", False) or len(out_csvs) > 1 or bool(failed_items)
+        if is_batch:
+            if failed_items:
+                fail_preview = "\n".join(f"- {os.path.basename(p)}: {msg}" for p, msg in failed_items[:10])
+                if len(failed_items) > 10:
+                    fail_preview += f"\n... 외 {len(failed_items) - 10}개"
+                QMessageBox.warning(
+                    self,
+                    "일부 파일 변환 실패",
+                    f"총 {len(out_csvs) + len(failed_items)}개 중 {len(out_csvs)}개 변환 완료, "
+                    f"{len(failed_items)}개 실패했습니다.\n\n[실패 목록]\n{fail_preview}",
+                )
+            else:
+                self.show_toast(f"BLF {len(out_csvs)}개 파일 → CSV 일괄 변환 완료", 3500)
+        else:
+            self.show_toast("CSV 파일로 변환 완료", 3000)
 
     # ---------- ② CSV -> 선택 항목 엑셀 생성 + 그래프 그리기 ----------
     def _run_step2_excel_and_chart(self):
