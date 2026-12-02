@@ -522,6 +522,7 @@ from PyQt6.QtWidgets import (
     QVBoxLayout,
     QHBoxLayout,
     QGridLayout,
+    QLayout,
     QGroupBox,
     QLabel,
     QLineEdit,
@@ -3474,6 +3475,7 @@ class BLFAnalyzerWindow(QMainWindow):
         opt2_lay = QVBoxLayout(opt2_box)
         opt2_lay.setContentsMargins(8, 8, 8, 8)
         opt2_lay.setSpacing(8)
+        opt2_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
 
         agg_row = QHBoxLayout()
         agg_row.setContentsMargins(0, 0, 0, 0)
@@ -3519,53 +3521,59 @@ class BLFAnalyzerWindow(QMainWindow):
         dual_hdr_row.addWidget(self.btn_clear_dual)
         opt2_lay.addLayout(dual_hdr_row)
 
-        dual_grid = QGridLayout()
-        dual_grid.setContentsMargins(0, 0, 0, 0)
-        dual_grid.setHorizontalSpacing(8)
-        dual_grid.setVerticalSpacing(6)
-        dual_grid.setColumnStretch(0, 1)
-        dual_grid.setColumnStretch(1, 0)
+        btn_col_w = 126
+        btn_row_h = 30
+        btn_gap = 6
+
+        dual_body = QHBoxLayout()
+        dual_body.setContentsMargins(0, 0, 0, 0)
+        dual_body.setSpacing(8)
+
+        dual_left_col = QVBoxLayout()
+        dual_left_col.setContentsMargins(0, 0, 0, 0)
+        dual_left_col.setSpacing(btn_gap)
 
         dual_row = QHBoxLayout()
         dual_row.setContentsMargins(0, 0, 0, 0)
         dual_row.setSpacing(6)
         dual_row.addWidget(QLabel("좌축:"))
         self.cb_dual_1 = QComboBox()
-        self.cb_dual_1.setFixedHeight(30)
+        self.cb_dual_1.setFixedHeight(btn_row_h)
         self.cb_dual_1.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         dual_row.addWidget(self.cb_dual_1, 1)
         dual_row.addWidget(QLabel("우축:"))
         self.cb_dual_2 = QComboBox()
-        self.cb_dual_2.setFixedHeight(30)
+        self.cb_dual_2.setFixedHeight(btn_row_h)
         self.cb_dual_2.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         dual_row.addWidget(self.cb_dual_2, 1)
-        dual_grid.addLayout(dual_row, 0, 0)
+        dual_left_col.addLayout(dual_row)
 
-        btn_col_w = 126
-        btn_row_h = 30
+        self.list_dual_pairs = QListWidget()
+        self.list_dual_pairs.setFixedHeight(btn_row_h * 3 + btn_gap * 2)  # 오른쪽 버튼 3개 + 간격 2개 높이와 정확히 일치
+        self.list_dual_pairs.setToolTip(
+            "여기에 추가된 모든 2중 축 비교 그래프가 한꺼번에 그려집니다.\n"
+            "(비어 있으면 위 좌축·우축 조합 1개만 생성 · 더블클릭 시 삭제)"
+        )
+        self.list_dual_pairs.itemDoubleClicked.connect(self._remove_dual_pair_item)
+        dual_left_col.addWidget(self.list_dual_pairs)
+
+        dual_right_col = QVBoxLayout()
+        dual_right_col.setContentsMargins(0, 0, 0, 0)
+        dual_right_col.setSpacing(btn_gap)
 
         self.btn_add_dual = QPushButton("+ 추가")
         self.btn_add_dual.setFixedSize(btn_col_w, btn_row_h)
         self.btn_add_dual.setToolTip("현재 선택한 좌축·우축 조합을 아래 비교 차트 목록에 추가합니다")
         self.btn_add_dual.setStyleSheet("padding: 3px 10px;")
         self.btn_add_dual.clicked.connect(lambda: self._add_dual_pair())
-        dual_grid.addWidget(self.btn_add_dual, 0, 1)
-
-        self.list_dual_pairs = QListWidget()
-        self.list_dual_pairs.setFixedHeight(btn_row_h * 3 + 6 * 2)  # 오른쪽 버튼 3개 높이와 일치 (기본 3개 이상 표시)
-        self.list_dual_pairs.setToolTip(
-            "여기에 추가된 모든 2중 축 비교 그래프가 한꺼번에 그려집니다.\n"
-            "(비어 있으면 위 좌축·우축 조합 1개만 생성 · 더블클릭 시 삭제)"
-        )
-        self.list_dual_pairs.itemDoubleClicked.connect(self._remove_dual_pair_item)
-        dual_grid.addWidget(self.list_dual_pairs, 1, 0, 3, 1)
+        dual_right_col.addWidget(self.btn_add_dual)
 
         self.btn_del_dual = QPushButton("선택 삭제")
         self.btn_del_dual.setFixedSize(btn_col_w, btn_row_h)
         self.btn_del_dual.setToolTip("목록에서 선택한 비교 차트를 제거합니다")
         self.btn_del_dual.setStyleSheet("padding: 3px 10px;")
         self.btn_del_dual.clicked.connect(self._remove_selected_dual_pair)
-        dual_grid.addWidget(self.btn_del_dual, 1, 1)
+        dual_right_col.addWidget(self.btn_del_dual)
 
         self.btn_run_excel = QPushButton("③ 차트 그리기")
         self.btn_run_excel.setObjectName("primaryGreen")
@@ -3574,7 +3582,7 @@ class BLFAnalyzerWindow(QMainWindow):
         self.btn_run_excel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_run_excel.setToolTip("선택한 차량 데이터와 비교 차트로 엑셀(.xlsx) 생성 및 그래프 그리기")
         self.btn_run_excel.clicked.connect(self._run_step2_excel_and_chart)
-        dual_grid.addWidget(self.btn_run_excel, 2, 1)
+        dual_right_col.addWidget(self.btn_run_excel)
 
         self.btn_open_xlsx = QPushButton("엑셀 열기")
         self.btn_open_xlsx.setFixedSize(btn_col_w, btn_row_h)
@@ -3582,9 +3590,11 @@ class BLFAnalyzerWindow(QMainWindow):
         self.btn_open_xlsx.setEnabled(False)
         self.btn_open_xlsx.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_xlsx.clicked.connect(self._open_excel_file)
-        dual_grid.addWidget(self.btn_open_xlsx, 3, 1)
+        dual_right_col.addWidget(self.btn_open_xlsx)
 
-        opt2_lay.addLayout(dual_grid)
+        dual_body.addLayout(dual_left_col, 1)
+        dual_body.addLayout(dual_right_col, 0)
+        opt2_lay.addLayout(dual_body)
         l_lay.addWidget(opt2_box)
 
         splitter.addWidget(left_group)
