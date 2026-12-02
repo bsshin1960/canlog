@@ -11,6 +11,7 @@ import sys
 import json
 import math
 import glob
+from datetime import datetime
 from collections import Counter
 
 import numpy as np
@@ -988,6 +989,479 @@ class VSBMergeDialog(QDialog):
         return self._existing_paths(), self.ed_out.text().strip()
 
 
+def _sanitize_preset_filename(name: str) -> str:
+    """Windows 파일명 금지 문자를 정리해 안전한 프리셋 파일 스템을 반환합니다."""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name.strip())
+    return cleaned.strip(" .")
+
+
+class CorePresetDialog(QDialog):
+    """CSV 채널을 선택하고 루트 '핵심항목' 폴더에 프리셋으로 저장·불러오기·실행하는 대화상자."""
+
+    BUILTIN_KEY = "__BUILTIN_DEFAULT__"
+
+    def __init__(
+        self,
+        presets_dir: str,
+        csv_columns: list[str],
+        label_map: dict[str, str],
+        initial_selected: list[str],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle("핵심 항목 선택 및 목록 관리")
+        self.resize(840, 580)
+        self.setMinimumSize(720, 480)
+
+        self.presets_dir = presets_dir
+        os.makedirs(self.presets_dir, exist_ok=True)
+        self.csv_columns = list(csv_columns)
+        self.label_map = dict(label_map)
+        self._col_lower_map = {c.lower(): c for c in self.csv_columns}
+        self._updating_channels = False
+        self.run_after_apply = False
+        self.selected_preset_name = ""
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        # 상단 안내
+        top_row = QHBoxLayout()
+        lbl_desc = QLabel(
+            f"CSV 채널을 선택해 임의의 이름으로 저장하면 루트 폴더({self.presets_dir})에 보관되어 다음에도 쉽게 불러 실행할 수 있습니다."
+        )
+        lbl_desc.setWordWrap(True)
+        lbl_desc.setStyleSheet("color: #334155;")
+        top_row.addWidget(lbl_desc, 1)
+
+        self.btn_open_dir = QPushButton("핵심항목 폴더 열기")
+        self.btn_open_dir.clicked.connect(self._open_presets_dir)
+        top_row.addWidget(self.btn_open_dir)
+        lay.addLayout(top_row)
+
+        # 중앙 2단 스플리터 (좌: 저장된 핵심 목록 / 우: 현재 CSV 채널 목록)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(6)
+
+        # --- 좌측: 저장된 핵심 목록 ---
+        left_box = QGroupBox(" 저장된 핵심 목록 (클릭: 불러오기 · 더블클릭: 즉시 적용) ")
+        l_lay = QVBoxLayout(left_box)
+        l_lay.setSpacing(6)
+
+        self.list_presets = QListWidget()
+        self.list_presets.itemClicked.connect(self._on_preset_clicked)
+        self.list_presets.itemDoubleClicked.connect(self._on_preset_double_clicked)
+        l_lay.addWidget(self.list_presets, 1)
+
+        pbtn_row = QHBoxLayout()
+        pbtn_row.setSpacing(6)
+        self.btn_load_preset = QPushButton("불러오기")
+        self.btn_load_preset.clicked.connect(self._apply_current_preset_to_channels)
+        self.btn_rename_preset = QPushButton("이름 변경")
+        self.btn_rename_preset.clicked.connect(self._rename_selected_preset)
+        self.btn_del_preset = QPushButton("삭제")
+        self.btn_del_preset.clicked.connect(self._delete_selected_preset)
+        pbtn_row.addWidget(self.btn_load_preset)
+        pbtn_row.addWidget(self.btn_rename_preset)
+        pbtn_row.addWidget(self.btn_del_preset)
+        l_lay.addLayout(pbtn_row)
+
+        splitter.addWidget(left_box)
+
+        # --- 우측: 현재 CSV 채널 목록 ---
+        right_box = QGroupBox(f" 생성된 CSV 채널 목록 (총 {len(self.csv_columns)}개) ")
+        r_lay = QVBoxLayout(right_box)
+        r_lay.setSpacing(6)
+
+        search_row = QHBoxLayout()
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("채널명 / 한글명 검색...")
+        self.ed_search.setClearButtonEnabled(True)
+        self.ed_search.textChanged.connect(self._filter_channels)
+        search_row.addWidget(self.ed_search, 1)
+        self.lbl_count = QLabel("선택: 0개")
+        self.lbl_count.setStyleSheet("color: #1D4ED8; font-weight: bold;")
+        search_row.addWidget(self.lbl_count)
+        r_lay.addLayout(search_row)
+
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(6)
+        self.btn_chk_visible = QPushButton("표시 전체 선택")
+        self.btn_chk_visible.clicked.connect(lambda: self._set_visible_checked(True))
+        self.btn_unchk_all = QPushButton("전체 해제")
+        self.btn_unchk_all.clicked.connect(lambda: self._set_all_checked(False))
+        self.chk_only_selected = QCheckBox("선택 항목만 보기")
+        self.chk_only_selected.toggled.connect(lambda _: self._filter_channels())
+        ctrl_row.addWidget(self.btn_chk_visible)
+        ctrl_row.addWidget(self.btn_unchk_all)
+        ctrl_row.addStretch()
+        ctrl_row.addWidget(self.chk_only_selected)
+        r_lay.addLayout(ctrl_row)
+
+        self.list_channels = QListWidget()
+        self.list_channels.itemChanged.connect(self._on_channel_changed)
+        r_lay.addWidget(self.list_channels, 1)
+
+        splitter.addWidget(right_box)
+        splitter.setSizes([270, 530])
+        lay.addWidget(splitter, 1)
+
+        # 상태 안내 배너
+        self.lbl_info = QLabel("원하는 채널을 체크한 뒤 아래에 이름을 입력해 저장하거나, 좌측에서 저장된 핵심 목록을 선택하세요.")
+        self.lbl_info.setWordWrap(True)
+        self.lbl_info.setStyleSheet(
+            "background-color: #EFF6FF; color: #1E3A8A; border: 1px solid #BFDBFE; "
+            "border-radius: 5px; padding: 6px 10px; font-size: 9pt;"
+        )
+        lay.addWidget(self.lbl_info)
+
+        # 하단 1줄: 임의 이름으로 저장
+        save_row = QHBoxLayout()
+        save_row.setSpacing(8)
+        save_row.addWidget(QLabel("목록 이름:"))
+        self.ed_preset_name = QLineEdit()
+        self.ed_preset_name.setPlaceholderText("저장할 핵심 목록 이름 입력 (예: 믹서트럭_HEV, 공회전_분석)...")
+        save_row.addWidget(self.ed_preset_name, 1)
+        self.btn_save_preset = QPushButton("선택 채널 핵심 목록으로 저장")
+        self.btn_save_preset.setObjectName("primaryBlue")
+        self.btn_save_preset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save_preset.clicked.connect(self._save_preset)
+        save_row.addWidget(self.btn_save_preset)
+        lay.addLayout(save_row)
+
+        # 하단 2줄: 적용 / 바로 실행 / 취소
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        act_row.addStretch()
+        self.btn_cancel = QPushButton("취소")
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_apply = QPushButton("선택 항목 적용")
+        self.btn_apply.setObjectName("primaryBlue")
+        self.btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_apply.setMinimumWidth(130)
+        self.btn_apply.clicked.connect(lambda: self._accept_selection(run_now=False))
+        self.btn_apply_run = QPushButton("적용 후 엑셀·그래프 바로 실행")
+        self.btn_apply_run.setObjectName("primaryGreen")
+        self.btn_apply_run.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_apply_run.setMinimumWidth(195)
+        self.btn_apply_run.clicked.connect(lambda: self._accept_selection(run_now=True))
+        act_row.addWidget(self.btn_cancel)
+        act_row.addWidget(self.btn_apply)
+        act_row.addWidget(self.btn_apply_run)
+        lay.addLayout(act_row)
+
+        self._populate_channels(initial_selected)
+        self._reload_presets()
+
+    # ---------- 채널 리스트 관리 ----------
+    def _populate_channels(self, selected_cols: list[str]):
+        sel_set = set(selected_cols)
+        self._updating_channels = True
+        self.list_channels.clear()
+        for col in self.csv_columns:
+            label = self.label_map.get(col, col)
+            item = QListWidgetItem(label)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setData(Qt.ItemDataRole.UserRole, col)
+            item.setCheckState(Qt.CheckState.Checked if col in sel_set else Qt.CheckState.Unchecked)
+            self.list_channels.addItem(item)
+        self._updating_channels = False
+        self._update_channel_count()
+
+    def _get_checked_channels(self) -> list[str]:
+        res = []
+        for i in range(self.list_channels.count()):
+            it = self.list_channels.item(i)
+            if it.checkState() == Qt.CheckState.Checked:
+                res.append(str(it.data(Qt.ItemDataRole.UserRole)))
+        return res
+
+    def _on_channel_changed(self, _item: QListWidgetItem):
+        if self._updating_channels:
+            return
+        self._update_channel_count()
+        if self.chk_only_selected.isChecked():
+            self._filter_channels()
+
+    def _update_channel_count(self):
+        cnt = len(self._get_checked_channels())
+        self.lbl_count.setText(f"선택: {cnt} / {len(self.csv_columns)}개")
+
+    def _filter_channels(self):
+        q = self.ed_search.text().strip().lower()
+        only_sel = self.chk_only_selected.isChecked()
+        for i in range(self.list_channels.count()):
+            it = self.list_channels.item(i)
+            raw = str(it.data(Qt.ItemDataRole.UserRole) or "").lower()
+            txt = it.text().lower()
+            match_q = (not q) or (q in raw) or (q in txt)
+            match_sel = (not only_sel) or (it.checkState() == Qt.CheckState.Checked)
+            it.setHidden(not (match_q and match_sel))
+
+    def _set_visible_checked(self, checked: bool):
+        self._updating_channels = True
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self.list_channels.count()):
+            it = self.list_channels.item(i)
+            if not it.isHidden():
+                it.setCheckState(state)
+        self._updating_channels = False
+        self._update_channel_count()
+        if self.chk_only_selected.isChecked():
+            self._filter_channels()
+
+    def _set_all_checked(self, checked: bool):
+        self._updating_channels = True
+        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        for i in range(self.list_channels.count()):
+            self.list_channels.item(i).setCheckState(state)
+        self._updating_channels = False
+        self._update_channel_count()
+        if self.chk_only_selected.isChecked():
+            self._filter_channels()
+
+    # ---------- 프리셋 파일 읽기/쓰기 ----------
+    def _read_preset_file(self, path: str) -> tuple[str, list[str]]:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if path.lower().endswith(".json"):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    name = str(data.get("name") or stem).strip()
+                    sigs = [str(s) for s in data.get("signals", []) if str(s).strip()]
+                    return name, sigs
+                if isinstance(data, list):
+                    return stem, [str(s) for s in data if str(s).strip()]
+            except Exception:
+                return stem, []
+        else:
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
+                    sigs = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+                return stem, sigs
+            except Exception:
+                return stem, []
+        return stem, []
+
+    def _reload_presets(self, select_path: str | None = None):
+        os.makedirs(self.presets_dir, exist_ok=True)
+        self.list_presets.clear()
+
+        # 기본 내장 핵심 항목
+        builtin_sigs = list(DEFAULT_CORE_SIGNALS) + ["Vf_CANin_MotSpeed"]
+        it_def = QListWidgetItem("★ 기본 핵심 항목 (엔진·차속·연료·모터)")
+        it_def.setData(Qt.ItemDataRole.UserRole, {"kind": "builtin", "path": self.BUILTIN_KEY, "name": "기본 핵심 항목", "signals": builtin_sigs})
+        self.list_presets.addItem(it_def)
+
+        # 루트 '핵심항목' 폴더의 저장된 목록 (.json, .txt)
+        files = []
+        for ext in ("*.json", "*.txt"):
+            files.extend(glob.glob(os.path.join(self.presets_dir, ext)))
+        files = sorted(set(files), key=_natural_sort_key)
+
+        target_row = -1
+        for fp in files:
+            name, sigs = self._read_preset_file(fp)
+            it = QListWidgetItem(f"• {name}  ({len(sigs)}개)")
+            it.setToolTip(fp)
+            it.setData(Qt.ItemDataRole.UserRole, {"kind": "file", "path": fp, "name": name, "signals": sigs})
+            self.list_presets.addItem(it)
+            if select_path and os.path.normcase(os.path.abspath(fp)) == os.path.normcase(os.path.abspath(select_path)):
+                target_row = self.list_presets.count() - 1
+
+        if target_row >= 0:
+            self.list_presets.setCurrentRow(target_row)
+
+    def _apply_preset_item_to_channels(self, item: QListWidgetItem | None) -> bool:
+        if item is None:
+            return False
+        meta = item.data(Qt.ItemDataRole.UserRole) or {}
+        preset_name = str(meta.get("name", ""))
+        signals = list(meta.get("signals", []))
+
+        matched = []
+        missing = []
+        for s in signals:
+            if s in self.csv_columns:
+                matched.append(s)
+            elif s.lower() in self._col_lower_map:
+                matched.append(self._col_lower_map[s.lower()])
+            else:
+                missing.append(s)
+
+        matched_set = set(matched)
+        self._updating_channels = True
+        for i in range(self.list_channels.count()):
+            ch_it = self.list_channels.item(i)
+            raw = str(ch_it.data(Qt.ItemDataRole.UserRole))
+            ch_it.setCheckState(Qt.CheckState.Checked if raw in matched_set else Qt.CheckState.Unchecked)
+        self._updating_channels = False
+
+        self._update_channel_count()
+        self._filter_channels()
+
+        if meta.get("kind") == "file":
+            self.ed_preset_name.setText(preset_name)
+        self.selected_preset_name = preset_name
+
+        if not matched:
+            self.lbl_info.setText(
+                f"'{preset_name}' 목록과 일치하는 채널이 현재 CSV에 없습니다. 원하는 채널을 직접 체크해 주세요."
+            )
+            return False
+        if missing:
+            miss_preview = ", ".join(missing[:4]) + (" 외" if len(missing) > 4 else "")
+            self.lbl_info.setText(
+                f"'{preset_name}' 불러옴 — 총 {len(signals)}개 중 {len(matched)}개 일치 (현재 CSV 미포함 {len(missing)}개: {miss_preview})"
+            )
+        else:
+            self.lbl_info.setText(f"'{preset_name}' 불러옴 — {len(matched)}개 채널 모두 선택되었습니다.")
+        return True
+
+    def _on_preset_clicked(self, item: QListWidgetItem):
+        self._apply_preset_item_to_channels(item)
+
+    def _on_preset_double_clicked(self, item: QListWidgetItem):
+        if self._apply_preset_item_to_channels(item):
+            self._accept_selection(run_now=False)
+
+    def _apply_current_preset_to_channels(self):
+        it = self.list_presets.currentItem()
+        if it is None:
+            QMessageBox.information(self, "목록 선택", "불러올 핵심 목록을 좌측에서 선택해 주세요.")
+            return
+        self._apply_preset_item_to_channels(it)
+
+    def _save_preset(self):
+        chosen = self._get_checked_channels()
+        if not chosen:
+            QMessageBox.warning(self, "채널 미선택", "저장할 CSV 채널을 1개 이상 선택해 주세요.")
+            return
+        raw_name = self.ed_preset_name.text().strip()
+        if not raw_name:
+            QMessageBox.warning(self, "이름 입력", "저장할 핵심 목록 이름을 입력해 주세요.")
+            self.ed_preset_name.setFocus()
+            return
+        safe_stem = _sanitize_preset_filename(raw_name)
+        if not safe_stem:
+            QMessageBox.warning(self, "이름 오류", "파일명으로 사용할 수 없는 문자만 포함되어 있습니다.")
+            self.ed_preset_name.setFocus()
+            return
+
+        os.makedirs(self.presets_dir, exist_ok=True)
+        out_path = os.path.join(self.presets_dir, f"{safe_stem}.json")
+        if os.path.exists(out_path):
+            ans = QMessageBox.question(
+                self,
+                "덮어쓰기 확인",
+                f"'{raw_name}' 핵심 목록이 이미 존재합니다.\n현재 선택한 {len(chosen)}개 채널로 덮어쓰시겠습니까?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+
+        payload = {
+            "name": raw_name,
+            "signals": chosen,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            QMessageBox.critical(self, "저장 실패", f"핵심 목록 저장 중 오류가 발생했습니다:\n{e}")
+            return
+
+        self.selected_preset_name = raw_name
+        self._reload_presets(select_path=out_path)
+        self.lbl_info.setText(f"'{raw_name}' 핵심 목록 저장 완료 ({len(chosen)}개 채널) → {out_path}")
+
+    def _rename_selected_preset(self):
+        it = self.list_presets.currentItem()
+        if it is None:
+            return
+        meta = it.data(Qt.ItemDataRole.UserRole) or {}
+        if meta.get("kind") != "file":
+            QMessageBox.information(self, "안내", "기본 핵심 항목은 이름을 변경할 수 없습니다.")
+            return
+        old_path = str(meta["path"])
+        old_name = str(meta["name"])
+        new_name, ok = QInputDialog.getText(self, "핵심 목록 이름 변경", "새 목록 이름:", text=old_name)
+        if not ok or not new_name.strip():
+            return
+        new_name = new_name.strip()
+        safe_stem = _sanitize_preset_filename(new_name)
+        if not safe_stem:
+            QMessageBox.warning(self, "이름 오류", "유효한 파일 이름을 입력해 주세요.")
+            return
+        new_path = os.path.join(self.presets_dir, f"{safe_stem}.json")
+        if os.path.normcase(new_path) != os.path.normcase(old_path) and os.path.exists(new_path):
+            QMessageBox.warning(self, "이름 중복", f"'{new_name}' 이름의 핵심 목록이 이미 존재합니다.")
+            return
+        _, sigs = self._read_preset_file(old_path)
+        payload = {
+            "name": new_name,
+            "signals": sigs,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        try:
+            with open(new_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            if os.path.normcase(new_path) != os.path.normcase(old_path) and os.path.isfile(old_path):
+                os.remove(old_path)
+        except Exception as e:
+            QMessageBox.critical(self, "변경 실패", f"이름 변경 중 오류가 발생했습니다:\n{e}")
+            return
+        self.ed_preset_name.setText(new_name)
+        self._reload_presets(select_path=new_path)
+        self.lbl_info.setText(f"목록 이름이 '{new_name}'(으)로 변경되었습니다.")
+
+    def _delete_selected_preset(self):
+        it = self.list_presets.currentItem()
+        if it is None:
+            return
+        meta = it.data(Qt.ItemDataRole.UserRole) or {}
+        if meta.get("kind") != "file":
+            QMessageBox.information(self, "안내", "기본 핵심 항목은 삭제할 수 없습니다.")
+            return
+        fp = str(meta["path"])
+        name = str(meta["name"])
+        ans = QMessageBox.question(
+            self,
+            "핵심 목록 삭제",
+            f"'{name}' 핵심 목록을 삭제하시겠습니까?\n\n{fp}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            if os.path.isfile(fp):
+                os.remove(fp)
+        except Exception as e:
+            QMessageBox.critical(self, "삭제 실패", f"삭제 중 오류가 발생했습니다:\n{e}")
+            return
+        self._reload_presets()
+        self.lbl_info.setText(f"'{name}' 핵심 목록이 삭제되었습니다.")
+
+    def _open_presets_dir(self):
+        os.makedirs(self.presets_dir, exist_ok=True)
+        open_path_in_os(self.presets_dir)
+
+    def _accept_selection(self, run_now: bool):
+        chosen = self._get_checked_channels()
+        if not chosen:
+            QMessageBox.warning(self, "채널 미선택", "적용할 CSV 채널을 1개 이상 선택해 주세요.")
+            return
+        self.run_after_apply = run_now
+        self.accept()
+
+    def get_selected_signals(self) -> list[str]:
+        return self._get_checked_channels()
+
+
 class VSBToBLFWorker(QThread):
     progress = pyqtSignal(str, int)
     log_msg = pyqtSignal(str)
@@ -1868,6 +2342,14 @@ class BLFAnalyzerWindow(QMainWindow):
             if getattr(sys, "frozen", False)
             else os.path.dirname(os.path.abspath(__file__))
         )
+        # 루트 폴더의 '핵심항목' 폴더 (exe 실행 시 exe 폴더, 소스 실행 시 상위 프로젝트 루트 우선)
+        if getattr(sys, "frozen", False):
+            self.root_dir = self.script_dir
+        elif os.path.basename(self.script_dir).lower() == "datatochart" and os.path.isdir(os.path.dirname(self.script_dir)):
+            self.root_dir = os.path.dirname(self.script_dir)
+        else:
+            self.root_dir = self.script_dir
+        self.core_presets_dir = os.path.join(self.root_dir, "핵심항목")
 
         self.xlsx_path = ""
         self.csv_columns: list[str] = []
@@ -2165,7 +2647,7 @@ class BLFAnalyzerWindow(QMainWindow):
 
         quick_row = QHBoxLayout()
         self.btn_sel_core = QPushButton("핵심 항목")
-        self.btn_sel_core.setToolTip("엔진 RPM, 차량속도, 연료소모율 등 기본 핵심 항목 선택")
+        self.btn_sel_core.setToolTip("CSV 채널 선택·임의 이름 저장(루트 핵심항목 폴더) 및 저장된 목록 불러오기")
         self.btn_sel_core.clicked.connect(self._select_core_signals)
         self.btn_sel_all = QPushButton("표시 항목 전체")
         self.btn_sel_all.clicked.connect(lambda: self._set_visible_checked(True))
@@ -2887,22 +3369,43 @@ class BLFAnalyzerWindow(QMainWindow):
             item.setHidden(not visible)
 
     def _select_core_signals(self):
-        if self.list_signals.count() == 0:
+        if self.list_signals.count() == 0 or not self.csv_columns:
+            QMessageBox.information(
+                self,
+                "CSV 파일 필요",
+                "먼저 2단계에서 CSV를 생성하거나 3단계에서 CSV 파일을 열어 주세요.",
+            )
             return
+
+        label_map = {col: self._format_list_label(col) for col in self.csv_columns}
+        current_selected = self._get_selected_signals()
+        dlg = CorePresetDialog(
+            presets_dir=self.core_presets_dir,
+            csv_columns=self.csv_columns,
+            label_map=label_map,
+            initial_selected=current_selected,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        chosen = set(dlg.get_selected_signals())
         self._updating_list = True
-        matched = 0
         for i in range(self.list_signals.count()):
             item = self.list_signals.item(i)
-            raw = item.data(Qt.ItemDataRole.UserRole)
-            is_core = raw in DEFAULT_CORE_SIGNALS or raw == "Vf_CANin_MotSpeed"
-            if is_core:
-                matched += 1
-            item.setCheckState(Qt.CheckState.Checked if is_core else Qt.CheckState.Unchecked)
-        if matched == 0:
-            for i in range(min(4, self.list_signals.count())):
-                self.list_signals.item(i).setCheckState(Qt.CheckState.Checked)
+            raw = str(item.data(Qt.ItemDataRole.UserRole))
+            item.setCheckState(Qt.CheckState.Checked if raw in chosen else Qt.CheckState.Unchecked)
         self._updating_list = False
         self._update_selection_summary_and_combos()
+
+        preset_tag = f" ({dlg.selected_preset_name})" if dlg.selected_preset_name else ""
+        self.log(f"[핵심 항목 적용{preset_tag}] {len(chosen)}개 채널 선택됨")
+        self.set_status(f"핵심 항목{preset_tag} {len(chosen)}개 채널이 선택되었습니다.", 0)
+
+        if dlg.run_after_apply:
+            self._run_step2_excel_and_chart()
+        else:
+            self.show_toast(f"핵심 항목 {len(chosen)}개 채널 적용 완료", 2500)
 
     def _set_visible_checked(self, checked: bool):
         self._updating_list = True
