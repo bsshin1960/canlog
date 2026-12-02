@@ -71,6 +71,7 @@ from PyQt6.QtWidgets import (
     QSpinBox,
     QDoubleSpinBox,
     QFileDialog,
+    QDialog,
     QInputDialog,
     QMessageBox,
     QFrame,
@@ -641,6 +642,352 @@ def open_path_in_os(path: str):
 # =============================================================================
 # 백그라운드 작업 스레드
 # =============================================================================
+def _natural_sort_key(path: str):
+    """파일명 내 숫자를 자연 정렬(예: log_2.vsb < log_10.vsb)하기 위한 정렬 키."""
+    name = os.path.basename(path).lower()
+    return [int(tok) if tok.isdigit() else tok for tok in re.split(r"(\d+)", name)]
+
+
+class VSBMergeWorker(QThread):
+    progress = pyqtSignal(str, int)
+    log_msg = pyqtSignal(str)
+    finished_ok = pyqtSignal(str, int, int, float)  # out_vsb, total_msgs, file_count, out_mb
+    failed = pyqtSignal(str)
+
+    def __init__(self, vsb_paths: list[str], out_vsb: str):
+        super().__init__()
+        self.vsb_paths = [os.path.abspath(p) for p in vsb_paths]
+        self.out_vsb = os.path.abspath(out_vsb)
+
+    def run(self):
+        whandle = None
+        rhandle = None
+        buf = None
+        succeeded = False
+        try:
+            if not HAS_VSB_LIB:
+                raise RuntimeError(
+                    "ICS-VSBIO 패키지가 설치되어 있지 않습니다.\n"
+                    "터미널에서 'pip install ICS-VSBIO'를 실행해 주세요."
+                )
+            if len(self.vsb_paths) < 2:
+                raise RuntimeError("병합할 VSB 파일을 2개 이상 선택해 주세요.")
+
+            out_norm = os.path.normcase(self.out_vsb)
+            for p in self.vsb_paths:
+                if not os.path.isfile(p):
+                    raise RuntimeError(f"VSB 파일을 찾을 수 없습니다: {p}")
+                if os.path.normcase(p) == out_norm:
+                    raise RuntimeError("저장 파일 경로는 원본 입력 VSB 파일과 달라야 합니다.")
+
+            out_dir = os.path.dirname(self.out_vsb)
+            if out_dir and not os.path.isdir(out_dir):
+                os.makedirs(out_dir, exist_ok=True)
+
+            file_sizes = [max(1, os.path.getsize(p)) for p in self.vsb_paths]
+            total_bytes = sum(file_sizes)
+            total_mb = total_bytes / 1024 / 1024
+
+            self.progress.emit(f"VSB 파일 병합 준비 중... (총 {len(self.vsb_paths)}개)", 1)
+            self.log_msg.emit(
+                f"\n[VSB 파일 병합 시작] {len(self.vsb_paths)}개 파일 (총 {total_mb:.2f} MB) → {os.path.basename(self.out_vsb)}"
+            )
+
+            whandle = _vsbio.WriteVSBW(self.out_vsb)
+            if not whandle:
+                raise RuntimeError(f"출력 VSB 파일을 생성할 수 없습니다: {self.out_vsb}")
+
+            buf_size = 64
+            buf = _vsbio.VSBIOMalloc(buf_size)
+
+            total_written = 0
+            done_bytes = 0
+            last_pct = -1
+
+            for idx, src_path in enumerate(self.vsb_paths, start=1):
+                src_name = os.path.basename(src_path)
+                src_bytes = file_sizes[idx - 1]
+                self.log_msg.emit(f"  [{idx}/{len(self.vsb_paths)}] 읽는 중: {src_name} ({src_bytes / 1024 / 1024:.2f} MB)")
+
+                rhandle = _vsbio.ReadVSBW(src_path)
+                if not rhandle:
+                    raise RuntimeError(f"VSB 파일을 열 수 없습니다: {src_path}")
+
+                file_written = 0
+                while True:
+                    state, size = _vsbio.ReadNextMessage(rhandle, buf, buf_size)
+                    if state == _vsbio.eEndOfFile:
+                        break
+                    if state == _vsbio.eBufferTooSmall:
+                        _vsbio.VSBIOFree(buf)
+                        buf_size = max(int(size), buf_size * 2)
+                        buf = _vsbio.VSBIOMalloc(buf_size)
+                        continue
+                    if state == _vsbio.eError:
+                        err_txt = _vsbio.GetErrorMessage(rhandle) or "VSB 메시지 읽기 오류"
+                        raise RuntimeError(f"VSB 읽기 실패 ({src_name}): {err_txt}")
+                    if state != _vsbio.eSuccess:
+                        continue
+
+                    if not _vsbio.WriteMessage(whandle, buf, size):
+                        raise RuntimeError(f"VSB 쓰기 실패 ({src_name}, {file_written + 1:,}번째 메시지)")
+
+                    file_written += 1
+                    total_written += 1
+
+                    if file_written % 10_000 == 0:
+                        file_pct = max(0, min(100, int(_vsbio.GetProgress(rhandle))))
+                        overall = int(((done_bytes + src_bytes * (file_pct / 100.0)) / total_bytes) * 98)
+                        overall = max(1, min(98, overall))
+                        if overall != last_pct:
+                            last_pct = overall
+                            self.progress.emit(
+                                f"VSB 병합 중 ({idx}/{len(self.vsb_paths)}: {src_name})... {total_written:,} 프레임 ({overall}%)",
+                                overall,
+                            )
+
+                _vsbio.ReadClose(rhandle)
+                rhandle = None
+                done_bytes += src_bytes
+                self.log_msg.emit(f"       → {file_written:,} 프레임 병합 완료")
+
+            if total_written == 0:
+                raise RuntimeError("선택한 VSB 파일들에서 병합할 메시지가 발견되지 않았습니다.")
+
+            _vsbio.WriteClose(whandle)
+            whandle = None
+            succeeded = True
+
+            out_mb = os.path.getsize(self.out_vsb) / 1024 / 1024
+            self.log_msg.emit(f"  => VSB 병합 저장 완료: {self.out_vsb}")
+            self.log_msg.emit(
+                f"     (총 {len(self.vsb_paths)}개 파일, {total_written:,} 프레임, {out_mb:.2f} MB)"
+            )
+            self.progress.emit("VSB 파일 병합 완료! 1단계 VSB 칸에 병합 파일이 자동 입력되었습니다.", 100)
+            self.finished_ok.emit(self.out_vsb, total_written, len(self.vsb_paths), out_mb)
+        except Exception as e:
+            self.failed.emit(str(e))
+        finally:
+            if rhandle is not None:
+                try:
+                    _vsbio.ReadClose(rhandle)
+                except Exception:
+                    pass
+            if whandle is not None:
+                try:
+                    _vsbio.WriteClose(whandle)
+                except Exception:
+                    pass
+            if buf is not None:
+                try:
+                    _vsbio.VSBIOFree(buf)
+                except Exception:
+                    pass
+            if not succeeded and os.path.isfile(self.out_vsb):
+                try:
+                    os.remove(self.out_vsb)
+                except Exception:
+                    pass
+
+
+class VSBMergeDialog(QDialog):
+    """여러 .vsb 파일의 병합 순서와 출력 파일명을 지정하는 대화상자."""
+
+    def __init__(self, initial_files: list[str], start_dir: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("VSB 파일 병합")
+        self.resize(680, 420)
+        self._start_dir = start_dir
+        self._out_edited = False
+
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        lbl_info = QLabel("병합할 .vsb 파일 목록과 순서를 확인하세요. 위에서 아래 순서대로 하나의 .vsb 파일로 합쳐집니다.")
+        lbl_info.setWordWrap(True)
+        lbl_info.setStyleSheet("color: #334155;")
+        lay.addWidget(lbl_info)
+
+        mid = QHBoxLayout()
+        self.list_files = QListWidget()
+        self.list_files.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
+        mid.addWidget(self.list_files, 1)
+
+        btn_col = QVBoxLayout()
+        btn_col.setSpacing(6)
+        self.btn_add = QPushButton("파일 추가...")
+        self.btn_add.clicked.connect(self._add_files)
+        self.btn_remove = QPushButton("선택 삭제")
+        self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_up = QPushButton("▲ 위로")
+        self.btn_up.clicked.connect(lambda: self._move_item(-1))
+        self.btn_down = QPushButton("▼ 아래로")
+        self.btn_down.clicked.connect(lambda: self._move_item(1))
+        self.btn_sort = QPushButton("이름순 정렬")
+        self.btn_sort.clicked.connect(self._sort_files)
+
+        for b in (self.btn_add, self.btn_remove, self.btn_up, self.btn_down, self.btn_sort):
+            b.setMinimumWidth(98)
+            btn_col.addWidget(b)
+        btn_col.addStretch()
+        mid.addLayout(btn_col)
+        lay.addLayout(mid, 1)
+
+        self.lbl_summary = QLabel("선택된 파일: 0개")
+        self.lbl_summary.setStyleSheet("color: #1D4ED8; font-weight: bold;")
+        lay.addWidget(self.lbl_summary)
+
+        out_row = QHBoxLayout()
+        out_row.addWidget(QLabel("저장 파일:"))
+        self.ed_out = QLineEdit()
+        self.ed_out.setPlaceholderText("병합된 .vsb 파일 저장 경로...")
+        self.ed_out.textEdited.connect(self._on_out_edited)
+        out_row.addWidget(self.ed_out, 1)
+        self.btn_out_browse = QPushButton("위치 변경...")
+        self.btn_out_browse.clicked.connect(self._browse_output)
+        out_row.addWidget(self.btn_out_browse)
+        lay.addLayout(out_row)
+
+        act_row = QHBoxLayout()
+        act_row.addStretch()
+        self.btn_cancel = QPushButton("취소")
+        self.btn_cancel.clicked.connect(self.reject)
+        self.btn_ok = QPushButton("병합 실행")
+        self.btn_ok.setObjectName("primaryBlue")
+        self.btn_ok.setMinimumWidth(120)
+        self.btn_ok.clicked.connect(self._on_accept)
+        act_row.addWidget(self.btn_cancel)
+        act_row.addWidget(self.btn_ok)
+        lay.addLayout(act_row)
+
+        self._append_paths(initial_files)
+
+    def _on_out_edited(self, _text: str):
+        self._out_edited = True
+
+    def _default_output_path(self, first_path: str) -> str:
+        d = os.path.dirname(first_path)
+        stem = os.path.splitext(os.path.basename(first_path))[0]
+        cand = os.path.join(d, f"{stem}_merged.vsb")
+        idx = 2
+        while os.path.exists(cand):
+            cand = os.path.join(d, f"{stem}_merged_{idx}.vsb")
+            idx += 1
+        return cand
+
+    def _existing_paths(self) -> list[str]:
+        return [str(self.list_files.item(i).data(Qt.ItemDataRole.UserRole)) for i in range(self.list_files.count())]
+
+    def _refresh_list_display(self):
+        paths = self._existing_paths()
+        total_mb = 0.0
+        for i, p in enumerate(paths):
+            sz_mb = (os.path.getsize(p) / 1024 / 1024) if os.path.isfile(p) else 0.0
+            total_mb += sz_mb
+            item = self.list_files.item(i)
+            item.setText(f"{i + 1}. {os.path.basename(p)}   ({sz_mb:.2f} MB)")
+            item.setToolTip(p)
+        self.lbl_summary.setText(f"선택된 파일: {len(paths)}개  |  예상 합계 용량: {total_mb:.2f} MB")
+        if paths and not self._out_edited:
+            self.ed_out.setText(self._default_output_path(paths[0]))
+        elif not paths and not self._out_edited:
+            self.ed_out.clear()
+
+    def _append_paths(self, new_paths: list[str]):
+        seen = {os.path.normcase(os.path.abspath(p)) for p in self._existing_paths()}
+        for p in new_paths:
+            ap = os.path.abspath(p)
+            norm = os.path.normcase(ap)
+            if norm in seen or not os.path.isfile(ap):
+                continue
+            seen.add(norm)
+            it = QListWidgetItem()
+            it.setData(Qt.ItemDataRole.UserRole, ap)
+            self.list_files.addItem(it)
+            self._start_dir = os.path.dirname(ap)
+        self._refresh_list_display()
+
+    def _add_files(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "추가할 VSB 파일 선택", self._start_dir, "Vehicle Spy VSB 파일 (*.vsb);;모든 파일 (*.*)"
+        )
+        if files:
+            self._append_paths(sorted(files, key=_natural_sort_key))
+
+    def _remove_selected(self):
+        rows = sorted({self.list_files.row(it) for it in self.list_files.selectedItems()}, reverse=True)
+        for r in rows:
+            self.list_files.takeItem(r)
+        self._refresh_list_display()
+
+    def _move_item(self, delta: int):
+        row = self.list_files.currentRow()
+        if row < 0:
+            return
+        target = row + delta
+        if target < 0 or target >= self.list_files.count():
+            return
+        it = self.list_files.takeItem(row)
+        self.list_files.insertItem(target, it)
+        self.list_files.setCurrentRow(target)
+        self._refresh_list_display()
+
+    def _sort_files(self):
+        paths = sorted(self._existing_paths(), key=_natural_sort_key)
+        self.list_files.clear()
+        for p in paths:
+            it = QListWidgetItem()
+            it.setData(Qt.ItemDataRole.UserRole, p)
+            self.list_files.addItem(it)
+        self._refresh_list_display()
+
+    def _browse_output(self):
+        cur = self.ed_out.text().strip() or self._start_dir
+        p, _ = QFileDialog.getSaveFileName(self, "병합된 VSB 파일 저장 위치", cur, "Vehicle Spy VSB 파일 (*.vsb)")
+        if p:
+            if not p.lower().endswith(".vsb"):
+                p += ".vsb"
+            self._out_edited = True
+            self.ed_out.setText(os.path.abspath(p))
+
+    def _on_accept(self):
+        paths = self._existing_paths()
+        if len(paths) < 2:
+            QMessageBox.warning(self, "파일 개수 확인", "병합할 .vsb 파일을 2개 이상 추가해 주세요.")
+            return
+        out_path = self.ed_out.text().strip()
+        if not out_path:
+            QMessageBox.warning(self, "저장 경로 확인", "병합 결과를 저장할 .vsb 파일 경로를 지정해 주세요.")
+            return
+        if not out_path.lower().endswith(".vsb"):
+            out_path += ".vsb"
+            self.ed_out.setText(out_path)
+        out_abs = os.path.abspath(out_path)
+        input_norms = {os.path.normcase(os.path.abspath(p)) for p in paths}
+        if os.path.normcase(out_abs) in input_norms:
+            QMessageBox.warning(
+                self,
+                "저장 경로 오류",
+                "저장 파일 경로가 입력 파일 중 하나와 동일합니다.\n다른 파일 이름으로 지정해 주세요.",
+            )
+            return
+        if os.path.exists(out_abs):
+            ans = QMessageBox.question(
+                self,
+                "덮어쓰기 확인",
+                f"이미 같은 이름의 파일이 존재합니다.\n덮어쓰시겠습니까?\n\n{out_abs}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+        self.ed_out.setText(out_abs)
+        self.accept()
+
+    def get_result(self) -> tuple[list[str], str]:
+        return self._existing_paths(), self.ed_out.text().strip()
+
+
 class VSBToBLFWorker(QThread):
     progress = pyqtSignal(str, int)
     log_msg = pyqtSignal(str)
@@ -1723,6 +2070,10 @@ class BLFAnalyzerWindow(QMainWindow):
         self.btn_browse_vsb = QPushButton("VSB 찾기")
         self.btn_browse_vsb.clicked.connect(self._browse_vsb)
         s0_lay.addWidget(self.btn_browse_vsb)
+        self.btn_merge_vsb = QPushButton("파일 병합")
+        self.btn_merge_vsb.setToolTip("여러 개의 .vsb 파일을 하나의 .vsb 파일로 병합합니다 (저장 후 1단계 칸에 자동 입력)")
+        self.btn_merge_vsb.clicked.connect(self._merge_vsb_files)
+        s0_lay.addWidget(self.btn_merge_vsb)
         self.btn_run_blf = QPushButton("① VSB → BLF 변환 실행")
         self.btn_run_blf.setObjectName("primaryBlue")
         self.btn_run_blf.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -2138,7 +2489,7 @@ class BLFAnalyzerWindow(QMainWindow):
 
         # 작업 중 잠금 대상 위젯
         self._lockable_widgets = [
-            self.ed_vsb, self.btn_browse_vsb, self.btn_run_blf,
+            self.ed_vsb, self.btn_browse_vsb, self.btn_merge_vsb, self.btn_run_blf,
             self.ed_blf, self.btn_browse_blf,
             self.ed_dbc, self.btn_browse_dbc,
             self.rb_100ms, self.rb_500ms, self.rb_1s, self.rb_raw,
@@ -2618,6 +2969,40 @@ class BLFAnalyzerWindow(QMainWindow):
 
         self.cb_dual_1.blockSignals(False)
         self.cb_dual_2.blockSignals(False)
+
+    # ---------- VSB 파일 병합 ----------
+    def _merge_vsb_files(self):
+        if self._worker and self._worker.isRunning():
+            return
+        start_dir = os.path.dirname(self.ed_vsb.text()) if self.ed_vsb.text().strip() else self.script_dir
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "병합할 VSB 파일 선택 (2개 이상)",
+            start_dir,
+            "Vehicle Spy VSB 파일 (*.vsb);;모든 파일 (*.*)",
+        )
+        if not files:
+            return
+        ordered = sorted(files, key=_natural_sort_key)
+        dlg_start_dir = os.path.dirname(ordered[0]) if ordered else start_dir
+        dlg = VSBMergeDialog(ordered, dlg_start_dir, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        vsb_paths, out_vsb = dlg.get_result()
+
+        self.tabs.setCurrentIndex(2)  # 실행 로그 탭 표시
+        self.set_busy(True)
+        self._worker = VSBMergeWorker(vsb_paths, out_vsb)
+        self._worker.progress.connect(self.set_status)
+        self._worker.log_msg.connect(self.log)
+        self._worker.finished_ok.connect(self._on_merge_vsb_done)
+        self._worker.failed.connect(self._on_worker_error)
+        self._worker.start()
+
+    def _on_merge_vsb_done(self, out_vsb: str, _total_msgs: int, file_count: int, out_mb: float):
+        self.set_busy(False)
+        self._set_vsb(out_vsb)
+        self.show_toast(f"VSB {file_count}개 파일 병합 완료 ({out_mb:.1f} MB)", 3500)
 
     # ---------- ① VSB -> BLF 실행 ----------
     def _run_step0_blf(self):
