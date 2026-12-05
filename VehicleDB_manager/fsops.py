@@ -10,6 +10,7 @@ from typing import Optional, Tuple
 from .scanner import resolve_folder_path
 
 BAD_CHARS = set('\\/:*?"<>|_')
+FS_BAD_CHARS = set('\\/:*?"<>|')
 
 
 def build_folder_name(
@@ -19,11 +20,14 @@ def build_folder_name(
     target: str,
     kind: str,
     d: Optional[date],
-    round_no: Optional[int],
+    round_no: Optional[object],
+    dbc: Optional[str] = None,
 ) -> str:
     ymd = f"{d:%y%m%d}" if d is not None else "260000"
-    suffix = f"_{round_no}" if round_no is not None else ""
-    return f"{int(vid):04d}_{name}_{maker}_{target}_{kind}_{ymd}{suffix}"
+    dbc_part = f"_{dbc}" if dbc else ""
+    round_text = "" if round_no is None else str(round_no).strip()
+    suffix = f"_{round_text}" if round_text else ""
+    return f"{int(vid):04d}_{name}_{maker}_{target}_{kind}{dbc_part}_{ymd}{suffix}"
 
 
 def validate_field(col: str, text: str) -> Tuple[bool, object, str]:
@@ -45,9 +49,17 @@ def validate_field(col: str, text: str) -> Tuple[bool, object, str]:
     if col == "차수":
         if not text:
             return True, None, ""
-        if not re.fullmatch(r"\d+", text) or int(text) < 1:
-            return False, None, "차수는 1 이상의 숫자여야 합니다. 예: 1, 3, 10"
-        return True, int(text), ""
+        bad = sorted(set(text) & FS_BAD_CHARS)
+        if bad:
+            return False, None, f"차수(설명)에는 {' '.join(bad)} 문자를 쓸 수 없습니다. (폴더 이름에 쓸 수 없는 문자)"
+        return True, text, ""
+    if col == "DBC":
+        if not text:
+            return True, None, ""
+        bad = sorted(set(text) & BAD_CHARS)
+        if bad:
+            return False, None, f"DBC에는 {' '.join(bad)} 문자를 쓸 수 없습니다. (폴더 이름에 쓰이는 문자)"
+        return True, text, ""
     if col in ("차량명", "제조사", "대상", "구분"):
         if not text:
             return False, None, f"{col}은(는) 비워 둘 수 없습니다."
@@ -89,7 +101,7 @@ def plan_rename(before: dict, after: dict, root: str = "") -> RenamePlan:
     exists = bool(old_folder is not None and old_folder.is_dir())
     new_name = build_folder_name(
         after["id"], after["차량명"], after["제조사"],
-        after["대상"], after["구분"], after.get("평가일"), after.get("차수"),
+        after["대상"], after["구분"], after.get("평가일"), after.get("차수"), after.get("DBC"),
     )
     new_file = old_file
     if old_file and old_folder is not None:

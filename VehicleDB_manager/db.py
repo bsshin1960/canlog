@@ -12,9 +12,9 @@ except ImportError:  # 설치 전에도 화면은 열리도록
     psycopg = None
     dict_row = None
 
-COLUMNS = ["id", "차량명", "제조사", "대상", "구분", "평가일", "차수", "폴더명", "파일명", "파일경로"]
-EDITABLE = ["id", "차량명", "제조사", "대상", "구분", "평가일", "차수"]
-DBCOL: dict[str, str] = {}
+COLUMNS = ["id", "차량명", "제조사", "대상", "구분", "DBC", "평가일", "차수", "폴더명", "파일명", "파일경로"]
+EDITABLE = ["id", "차량명", "제조사", "대상", "구분", "DBC", "평가일", "차수"]
+DBCOL: dict[str, str] = {"DBC": "dbc"}
 
 CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS vehicle2 (
@@ -23,8 +23,9 @@ CREATE TABLE IF NOT EXISTS vehicle2 (
     제조사 VARCHAR(30),
     대상 VARCHAR(40),
     구분 VARCHAR(30),
+    dbc VARCHAR(60),
     평가일 DATE,
-    차수 INTEGER,
+    차수 TEXT,
     폴더명 VARCHAR(200),
     파일명 VARCHAR(200),
     파일경로 VARCHAR(400)
@@ -46,13 +47,13 @@ CREATE TABLE IF NOT EXISTS vehicle2_log (
 """
 
 SELECT_ALL = (
-    "SELECT id, 차량명, 제조사, 대상, 구분, 평가일, 차수, 폴더명, 파일명, 파일경로 "
+    'SELECT id, 차량명, 제조사, 대상, 구분, dbc AS "DBC", 평가일, 차수, 폴더명, 파일명, 파일경로 '
     "FROM vehicle2 ORDER BY id"
 )
 
 INSERT_ROW = (
-    "INSERT INTO vehicle2 (id, 차량명, 제조사, 대상, 구분, 평가일, 차수, 폴더명, 파일명, 파일경로) "
-    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING"
+    "INSERT INTO vehicle2 (id, 차량명, 제조사, 대상, 구분, dbc, 평가일, 차수, 폴더명, 파일명, 파일경로) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (id) DO NOTHING"
 )
 LOG_ADD = "INSERT INTO vehicle2_log (작업, id, 행백업) SELECT '추가', id, to_jsonb(v) FROM vehicle2 v WHERE id = %s"
 
@@ -202,6 +203,14 @@ class Database:
         def work(c):
             c.execute(CREATE_TABLE)
             c.execute(CREATE_LOG)
+            # 기존 테이블 자동 마이그레이션: dbc 컬럼 추가 및 차수(INTEGER -> TEXT) 변환
+            c.execute("ALTER TABLE vehicle2 ADD COLUMN IF NOT EXISTS dbc VARCHAR(60)")
+            col_info = c.execute(
+                "SELECT data_type FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND table_name = 'vehicle2' AND column_name = '차수'"
+            ).fetchone()
+            if col_info and col_info.get("data_type") != "text":
+                c.execute("ALTER TABLE vehicle2 ALTER COLUMN 차수 TYPE TEXT USING 차수::text")
         self._run(work)
 
     # ---- 조회 ----
@@ -221,7 +230,7 @@ class Database:
             for r in rows:
                 cur = c.execute(
                     INSERT_ROW,
-                    (r["id"], r["차량명"], r["제조사"], r["대상"], r["구분"],
+                    (r["id"], r["차량명"], r["제조사"], r["대상"], r["구분"], r.get("DBC"),
                      r["평가일"], r["차수"], r["폴더명"], r["파일명"], r["파일경로"]),
                 )
                 if cur.rowcount == 1:

@@ -1,6 +1,6 @@
 """루트 폴더를 읽어 vehicle2 행으로 만들고, 이름 규칙·중복·불일치를 점검한다.
 
-폴더 규칙:  <루트>\\<그룹 2자리_차량명>\\<id 4자리_차량명_제조사_대상_구분_yymmdd_차수>\\<데이터파일(.blf/.csv)>
+폴더 규칙:  <루트>\\<그룹 2자리_차량명>\\<id 4자리_차량명_제조사_대상_구분[_DBC]_yymmdd[_차수/설명]>\\<데이터파일(.blf/.csv)>
 """
 from __future__ import annotations
 
@@ -10,9 +10,12 @@ from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional
 
-ID_DIR_RE = re.compile(r"^(\d{4})_([^_]+)_([^_]+)_([^_]+)_([^_]+)_(\d{6})(?:_(\d+))?$")
+ID_DIR_RE = re.compile(r"^(\d{4})_([^_]+)_([^_]+)_([^_]+)_([^_]+)(?:_([^_]+))?_(\d{6})(?:_(.+))?$")
 GROUP_DIR_RE = re.compile(r"^(\d{2})_(.+)$")
-SKIP_DIRS = {"__pycache__", "System Volume Information", "$RECYCLE.BIN", "DBC", "참조"}
+SKIP_DIRS = {
+    "__pycache__", "System Volume Information", "$RECYCLE.BIN",
+    "DBC", "DBC_C_엑셀", "DBC_G_엑셀", "DBC_ORIGIN", "참조",
+}
 DATA_EXTS = (".blf", ".csv")
 
 LEVEL_ERROR = "오류"
@@ -36,8 +39,9 @@ class FolderRecord:
     제조사: str
     대상: str
     구분: str
+    DBC: Optional[str]
     평가일: Optional[date]
-    차수: Optional[int]
+    차수: Optional[str]
     폴더명: str
     파일명: Optional[str]
     파일경로: Optional[str]
@@ -52,6 +56,7 @@ class FolderRecord:
             "제조사": self.제조사,
             "대상": self.대상,
             "구분": self.구분,
+            "DBC": self.DBC,
             "평가일": self.평가일,
             "차수": self.차수,
             "폴더명": self.폴더명,
@@ -142,22 +147,23 @@ def scan_root(root) -> ScanResult:
         if not m:
             general.append(Issue(
                 "RULE", LEVEL_ERROR, "",
-                f"폴더 이름이 규칙(id_차량명_제조사_대상_구분_평가일_차수)과 다름: {folder.name}",
+                f"폴더 이름이 규칙(id_차량명_제조사_대상_구분[_DBC]_평가일_차수/설명)과 다름: {folder.name}",
                 str(folder),
             ))
             return
-        vid_str, name, maker, target, kind, ymd, round_str = m.groups()
+        vid_str, name, maker, target, kind, dbc_name, ymd, round_str = m.groups()
         vid = int(vid_str)
         d, date_ok = _parse_date(ymd)
-        round_no = int(round_str) if round_str is not None else None
+        dbc_val = dbc_name.strip() if dbc_name else None
+        round_text = round_str.strip() if round_str and round_str.strip() else None
         rec = FolderRecord(
-            vid, group_dir, name, maker, target, kind, d, round_no,
+            vid, group_dir, name, maker, target, kind, dbc_val, d, round_text,
             folder.name, None, None, str(folder),
         )
         if not date_ok:
             rec.issues.append(Issue("DATE", LEVEL_ERROR, vid_str, f"날짜 {ymd}가 올바르지 않음", str(folder)))
-        if round_no is None:
-            rec.issues.append(Issue("ROUND_NONE", LEVEL_WARN, vid_str, "폴더 이름 끝에 _차수가 없음", str(folder)))
+        if round_text is None:
+            rec.issues.append(Issue("ROUND_NONE", LEVEL_WARN, vid_str, "폴더 이름 끝에 _차수(설명)가 없음", str(folder)))
 
         # 데이터 파일 찾기 (.blf 우선, 없으면 .csv)
         data_files = sorted(
@@ -250,7 +256,7 @@ def unique_records(scan: ScanResult) -> List[FolderRecord]:
     return [r for r in scan.records if count[r.id] == 1]
 
 
-COMPARE_FIELDS = ("차량명", "제조사", "대상", "구분", "평가일", "차수")
+COMPARE_FIELDS = ("차량명", "제조사", "대상", "구분", "DBC", "평가일", "차수")
 
 
 def build_issue_map(scan: Optional[ScanResult], db_rows: Optional[List[dict]]):

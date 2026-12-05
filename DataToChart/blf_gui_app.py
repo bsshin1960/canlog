@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-차량 평가 BLF → CSV · 선택 항목 엑셀(.xlsx) · 그래프 분석기 (PyQt6 v4.0)
+차량 평가 BLF → CSV · 선택 항목 엑셀(.xlsx) · 그래프 분석기 (PyQt6 V0.2)
 - BLF 파일 불러오기 / 드래그 앤 드롭 -> DBC 자동 매칭 -> 동일 폴더·동일 이름 .csv 저장
 - CSV 파일에서 원하는 차량 데이터(시그널)를 검색·선택 -> 클릭 한 번으로 동일 이름 .xlsx 생성 + 엑셀 차트 & 앱 내 그래프 표시
 """
@@ -22,7 +22,16 @@ from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.chart import LineChart, Reference
 from openpyxl.chart.axis import ChartLines
 from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.chart.text import RichText
+from openpyxl.chart.title import Title
 from openpyxl.drawing.line import LineProperties
+from openpyxl.drawing.text import (
+    CharacterProperties,
+    Font as DrawingFont,
+    Paragraph,
+    ParagraphProperties,
+    RegularTextRun,
+)
 from openpyxl.utils import get_column_letter
 
 try:
@@ -1061,21 +1070,134 @@ def detect_time_column(columns: list[str]) -> str | None:
     return columns[0]
 
 
+# "CSV 이름 변경.xlsx" 기준 공식 컬럼명 매핑 (하드코딩 — 외부 엑셀 파일 없이도 단독 동작)
+CSV_RENAME_MAP: dict[str, str] = {
+    "j1939::CCVS1::PTOGovernorState": "PTO상태",
+    "j1939::CCVS1::ParkingBrakeSwitch": "주차브레이크스위치",
+    "j1939::CCVS1::WheelBasedVehicleSpeed[km/h]": "차속[Km/h]",
+    "j1939::EEC2::AccelPedalPos1[%]": "액셀페달위치[%]",
+    "j1939::EEC1::EngSpeed[rpm]": "엔진속도[rpm]",
+    "j1939::LFE1::EngFuelRate[L/h]": "연료소모율[L/h]",
+    "Debug_Mix360V_r2::PTO_DBGd695h::Ve_MainState": "Main State",
+    "Debug_Mix360V_r2::PTO_DBGd691h::Ve_PTO_PowerState": "Power State",
+    "Woosu_MCU_r2_20260624::MCU2_to_VCU::mcu2_MT_Speed_Rt[rpm]": "모터속도[rpm]",
+    "Woosu_MCU_r2_20260624::MCU2_to_VCU::mcu2_MT_Tq_Rt[N.m]": "모터토크[Nm]",
+    "Debug_Mix360V_r2::PTO_DBGd695h::VfSigP_bar_PressureLoad1_A72": "펌프압력1[bar]",
+    "Debug_Mix360V_r2::PTO_DBGd699h::VfSigP_bar_PressureLoad2_A75": "펌프압력2[bar]",
+    "Debug_Mix360V_r2::PTO_DBGd693h::Ve_BMS1n2_SOCselectedBMS": "선택배터리",
+    "Debug_Mix360V_r2::PTO_DBGd693h::Vf_SOCcheck_SOC1_Pct": "SOC1[%]",
+    "Debug_Mix360V_r2::PTO_DBGd693h::Vf_SOCcheck_SOC2_Pct": "SOC2[%]",
+    "TorresHybird_ECAN_r8::BMS1::BMS_Volt[V]": "배터리전압[V]",
+    "TorresHybird_ECAN_r8::BMS1::BMS_Current[A]": "배터리전류[A]",
+    "Woosu_MCU_r2_20260624::MCU2_to_VCU_H::mcu2_MT_Speed_Rt_H[rpm]": "HSG회전수[rpm]",
+    "Woosu_MCU_r2_20260624::MCU2_to_VCU_H::mcu2_MT_Tq_Rt_H[N.m]": "HSG충전토크[Nm]",
+    "TorresHybird_ECAN_r8::BMS4::BMS_BattTemp[deg C.]": "배터리온도[°C]",
+    "Woosu_MCU_r2_20260624::MCU4_to_VCU::mcu4_MT_Temp[°C]": "모터온도[°C]",
+    "Woosu_MCU_r2_20260624::MCU4_to_VCU_H::mcu4_MT_Temp_H[°C]": "HGS온도[°C]",
+    "Woosu_MCU_r2_20260624::MCU4_to_VCU::mcu4_Estimated_IGBT_ChipTemp[°C]": "인버터온도[°C]",
+    "Debug_Mix360V_r2::PTO_DBGd695h::VfSigP_T_WaterTemp_A70": "전동화냉각수온도[°C]",
+    "TorresHybird_ECAN_r8::BMS5::BMS_Fault": "BMS폴트",
+    "YF_Ccan_r3::V_YFc_MCU2::CF_Mcu_Flt": "MCU폴트",
+    "YF_Ccan_r3::V_YFc_MCU2::CF_Gcu_Flt": "GCU폴트",
+    "Debug_Mix360V_r2::PTO_DBGd696h::V_UI01_MotorError": "UI 모터에러",
+    "Debug_Mix360V_r2::PTO_DBGd694h::V_UI1A_ChargingError": "UI 충전에러",
+}
+
+
+def _extract_signal_basename(col: str) -> str:
+    """DBC::MSG::Signal[unit] 형식에서 순수 시그널명만 추출합니다."""
+    s = str(col).strip()
+    if "::" in s:
+        s = s.rsplit("::", 1)[-1].strip()
+    s = re.sub(r"\[[^\]]*\]$", "", s).strip()
+    s = re.sub(r"\.\d+$", "", s).strip()
+    return s
+
+
+_CSV_RENAME_EXACT_LOWER: dict[str, str] = {
+    k.strip().lower(): v for k, v in CSV_RENAME_MAP.items()
+}
+_CSV_RENAME_SIGNAL_LOWER: dict[str, str] = {
+    _extract_signal_basename(k).lower(): v for k, v in CSV_RENAME_MAP.items()
+}
+_CSV_RENAME_ORDER_EXACT_LOWER: dict[str, int] = {
+    k.strip().lower(): idx for idx, k in enumerate(CSV_RENAME_MAP.keys())
+}
+_CSV_RENAME_ORDER_SIGNAL_LOWER: dict[str, int] = {
+    _extract_signal_basename(k).lower(): idx for idx, k in enumerate(CSV_RENAME_MAP.keys())
+}
+
+
+def get_csv_rename_priority(raw_name: str) -> int | None:
+    """29개 공식 한글 번역 항목이면 0~28 우선순위를 반환하고, 아니면 None을 반환합니다."""
+    raw = str(raw_name).strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if low in _CSV_RENAME_ORDER_EXACT_LOWER:
+        return _CSV_RENAME_ORDER_EXACT_LOWER[low]
+    base_low = _extract_signal_basename(raw).lower()
+    if base_low in _CSV_RENAME_ORDER_SIGNAL_LOWER:
+        return _CSV_RENAME_ORDER_SIGNAL_LOWER[base_low]
+    return None
+
+
+def sort_columns_with_priority(cols: list[str]) -> list[str]:
+    """29개 한글 번역 항목을 지정 순서(1~29)대로 맨 위에 배치하고, 나머지는 기존 순서를 유지합니다."""
+    indexed = list(enumerate(cols))
+
+    def _key(pair: tuple[int, str]):
+        orig_idx, col = pair
+        prio = get_csv_rename_priority(col)
+        if prio is not None:
+            return (0, prio, orig_idx)
+        return (1, orig_idx, orig_idx)
+
+    indexed.sort(key=_key)
+    return [col for _, col in indexed]
+
+
+def resolve_csv_rename(raw_name: str) -> str:
+    """CSV 이름 변경 매핑(하드코딩)에 일치하면 한글 번역명을 반환하고, 없으면 기존 이름 그대로 반환합니다."""
+    raw = str(raw_name).strip()
+    if not raw:
+        return raw_name
+    if raw in CSV_RENAME_MAP:
+        return CSV_RENAME_MAP[raw]
+    low = raw.lower()
+    if low in _CSV_RENAME_EXACT_LOWER:
+        return _CSV_RENAME_EXACT_LOWER[low]
+    base_low = _extract_signal_basename(raw).lower()
+    if base_low in _CSV_RENAME_SIGNAL_LOWER:
+        return _CSV_RENAME_SIGNAL_LOWER[base_low]
+    return raw_name
+
+
 def get_signal_meta(
     raw_name: str,
     color_idx: int,
     display_name: str | None = None,
     dbc_unit: str = "",
 ) -> tuple[str, str, int, str]:
-    """시그널의 (한글 표시명, 엑셀 서식, 반올림 자릿수, 16진수 색상)을 반환합니다."""
+    """시그널의 (표시명, 엑셀 서식, 반올림 자릿수, 16진수 색상)을 반환합니다.
+
+    표시명은 사용자 지정명 -> 하드코딩된 CSV 이름 변경 매핑 -> 기존 컬럼명 그대로 순으로 결정됩니다.
+    """
+    disp = display_name if display_name else resolve_csv_rename(raw_name)
+    base_sig = _extract_signal_basename(raw_name)
     if raw_name in KNOWN_SIGNALS:
-        known_disp, num_fmt, rnd, color = KNOWN_SIGNALS[raw_name]
-        return (display_name or known_disp, num_fmt, rnd, color)
+        _, num_fmt, rnd, color = KNOWN_SIGNALS[raw_name]
+        return (disp, num_fmt, rnd, color)
     if raw_name.lower() in _KNOWN_SIGNALS_LOWER:
-        known_disp, num_fmt, rnd, color = _KNOWN_SIGNALS_LOWER[raw_name.lower()]
-        return (display_name or known_disp, num_fmt, rnd, color)
+        _, num_fmt, rnd, color = _KNOWN_SIGNALS_LOWER[raw_name.lower()]
+        return (disp, num_fmt, rnd, color)
+    if base_sig in KNOWN_SIGNALS:
+        _, num_fmt, rnd, color = KNOWN_SIGNALS[base_sig]
+        return (disp, num_fmt, rnd, color)
+    if base_sig.lower() in _KNOWN_SIGNALS_LOWER:
+        _, num_fmt, rnd, color = _KNOWN_SIGNALS_LOWER[base_sig.lower()]
+        return (disp, num_fmt, rnd, color)
     color = CHART_PALETTE[color_idx % len(CHART_PALETTE)]
-    disp = display_name or auto_korean_signal_name(raw_name, dbc_unit)
     return (disp, "0.00", 2, color)
 
 
@@ -1098,6 +1220,37 @@ def make_dashed_gridlines() -> ChartLines:
             ln=LineProperties(solidFill="D1D5DB", prstDash="dash", w=6350)
         )
     )
+
+
+def make_styled_axis_title(text: str, color_hex: str, bold: bool = True, size_pt: int = 10) -> Title:
+    """엑셀 차트 축 제목을 지정 색상·굵은 글꼴로 생성합니다."""
+    font_ref = DrawingFont(typeface="Malgun Gothic")
+    cp = CharacterProperties(
+        b=bold,
+        sz=int(size_pt * 100),
+        solidFill=color_hex,
+        latin=font_ref,
+        ea=font_ref,
+    )
+    run = RegularTextRun(t=str(text), rPr=cp)
+    para = Paragraph(pPr=ParagraphProperties(defRPr=cp), r=[run])
+    title = Title()
+    title.overlay = False
+    title.tx.rich = RichText(p=[para])
+    return title
+
+
+def make_axis_tick_text_props(color_hex: str, bold: bool = True, size_pt: int = 9) -> RichText:
+    """엑셀 차트 축 눈금 글꼴 색상·굵기를 설정합니다."""
+    font_ref = DrawingFont(typeface="Malgun Gothic")
+    cp = CharacterProperties(
+        b=bold,
+        sz=int(size_pt * 100),
+        solidFill=color_hex,
+        latin=font_ref,
+        ea=font_ref,
+    )
+    return RichText(p=[Paragraph(pPr=ParagraphProperties(defRPr=cp))])
 
 
 def open_path_in_os(path: str):
@@ -1142,6 +1295,11 @@ def _find_vsb_files_in_dir(folder: str) -> list[str]:
 def _find_blf_files_in_dir(folder: str) -> list[str]:
     """지정 폴더 안의 모든 .blf 파일을 자연 정렬 순서로 반환합니다."""
     return _find_files_in_dir(folder, ".blf")
+
+
+def _find_csv_files_in_dir(folder: str) -> list[str]:
+    """지정 폴더 안의 모든 .csv 파일을 자연 정렬 순서로 반환합니다."""
+    return _find_files_in_dir(folder, ".csv")
 
 
 def _next_merged_vsb_path(first_path: str) -> str:
@@ -2429,16 +2587,25 @@ class BLFToCSVWorker(QThread):
         all_cols = []
         seen_schema = set()
         for item in selected:
+            dbc_stem = os.path.splitext(item["name"])[0]
             for m in item["db"].messages:
                 if m.name == "VECTOR__INDEPENDENT_SIG_MSG":
                     continue
                 k = (m.frame_id, bool(m.is_extended_frame))
                 if k in item["active_keys"]:
-                    msg_lookup[k] = m
+                    sig_col_map = {}
                     for s in m.signals:
-                        if s.name not in seen_schema:
-                            seen_schema.add(s.name)
-                            all_cols.append(s.name)
+                        unit_txt = str(s.unit).strip() if getattr(s, "unit", None) else ""
+                        col_name = (
+                            f"{dbc_stem}::{m.name}::{s.name}[{unit_txt}]"
+                            if unit_txt
+                            else f"{dbc_stem}::{m.name}::{s.name}"
+                        )
+                        sig_col_map[s.name] = col_name
+                        if col_name not in seen_schema:
+                            seen_schema.add(col_name)
+                            all_cols.append(col_name)
+                    msg_lookup[k] = (m, sig_col_map)
 
         resample_sec = None if self.resample_mode == "raw" else float(self.resample_mode)
         out_csv = os.path.splitext(blf_path)[0] + ".csv"
@@ -2471,21 +2638,23 @@ class BLFToCSVWorker(QThread):
                     )
                 if t0 is None:
                     t0 = msg.timestamp
-                m_obj = msg_lookup.get((msg.arbitration_id, bool(msg.is_extended_id)))
-                if m_obj is None:
+                entry = msg_lookup.get((msg.arbitration_id, bool(msg.is_extended_id)))
+                if entry is None:
                     continue
+                m_obj, sig_col_map = entry
                 try:
                     dec = m_obj.decode(msg.data, decode_choices=False, allow_truncated=True)
                 except Exception:
                     err_cnt += 1
                     continue
 
+                mapped_dec = {sig_col_map.get(sig_k, sig_k): sig_v for sig_k, sig_v in dec.items()}
                 decoded_cnt += 1
-                seen_data_cols.update(dec.keys())
+                seen_data_cols.update(mapped_dec.keys())
                 rel_t = max(0.0, msg.timestamp - t0)
 
                 if resample_sec is None:
-                    rows.append({"Time_s": round(rel_t, 6), **dec})
+                    rows.append({"Time_s": round(rel_t, 6), **mapped_dec})
                 else:
                     b = int(math.floor(rel_t / resample_sec))
                     if cur_bucket is None:
@@ -2493,7 +2662,7 @@ class BLFToCSVWorker(QThread):
                     elif b > cur_bucket:
                         rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
                         cur_bucket = b
-                    cur_state.update(dec)
+                    cur_state.update(mapped_dec)
 
         if resample_sec is not None and cur_bucket is not None and cur_state:
             rows.append({"Time_s": round(cur_bucket * resample_sec, 4), **cur_state})
@@ -2602,7 +2771,7 @@ class CSVToExcelChartWorker(QThread):
 
     def __init__(
         self,
-        csv_path: str,
+        csv_path: str | list[str],
         time_col: str,
         selected_cols: list[str],
         agg_mode: str,
@@ -2611,9 +2780,15 @@ class CSVToExcelChartWorker(QThread):
         display_name_map: dict[str, str] | None = None,
         dbc_units: dict[str, str] | None = None,
         dual_axis_pairs: list[tuple[str, str]] | None = None,
+        from_folder: bool = False,
     ):
         super().__init__()
-        self.csv_path = csv_path
+        if isinstance(csv_path, str):
+            self.csv_paths = [csv_path]
+        else:
+            self.csv_paths = [p for p in csv_path if p]
+        self.csv_path = self.csv_paths[0] if self.csv_paths else ""
+        self.from_folder = bool(from_folder)
         self.time_col = time_col
         self.selected_cols = selected_cols
         self.agg_mode = agg_mode
@@ -2627,69 +2802,121 @@ class CSVToExcelChartWorker(QThread):
         self.display_name_map = display_name_map or {}
         self.dbc_units = dbc_units or {}
 
-    def run(self):
-        try:
-            agg_meta = {
-                "0.1s": ("0.1초 평균", 0.1),
-                "0.5s": ("0.5초 평균", 0.5),
-                "1s": ("1초 평균", 1.0),
-                "5s": ("5초 평균", 5.0),
-                "10s": ("10초 평균", 10.0),
-                "raw": ("CSV 원본", None),
-            }
-            agg_label, agg_sec = agg_meta.get(self.agg_mode, ("CSV 원본", None))
-            self.progress.emit("3단계: CSV에서 선택된 차량 데이터 읽는 중...", 15)
-            self.log_msg.emit(
-                f"\n[③ 엑셀 생성 + 그래프 그리기 시작] {os.path.basename(self.csv_path)} "
-                f"(선택 항목 {len(self.selected_cols)}개, 집계: {agg_label})"
-            )
+    def _emit_step(self, msg: str, local_pct: int, file_idx: int, total_files: int, is_batch: bool):
+        if is_batch and total_files > 0:
+            overall = int(((file_idx + max(0, min(100, local_pct)) / 100.0) / total_files) * 100)
+            self.progress.emit(f"[{file_idx + 1}/{total_files}] {msg}", max(0, min(100, overall)))
+        else:
+            self.progress.emit(msg, max(0, min(100, local_pct)))
 
-            all_header_cols = list(read_csv_flexible(self.csv_path, nrows=0).columns)
-            selected_signal_cols = [c for c in self.selected_cols if c != self.time_col]
+    def _convert_single_csv(self, csv_path: str, file_idx: int, total_files: int, is_batch: bool) -> dict:
+        self.csv_path = csv_path
+        agg_meta = {
+            "0.1s": ("0.1초 평균", 0.1),
+            "0.5s": ("0.5초 평균", 0.5),
+            "1s": ("1초 평균", 1.0),
+            "5s": ("5초 평균", 5.0),
+            "10s": ("10초 평균", 10.0),
+            "raw": ("CSV 원본", None),
+        }
+        agg_label, agg_sec = agg_meta.get(self.agg_mode, ("CSV 원본", None))
+        self._emit_step(f"3단계: CSV 읽는 중 ({os.path.basename(csv_path)})...", 15, file_idx, total_files, is_batch)
+        prefix = f"[{file_idx + 1}/{total_files}] " if is_batch else ""
+        self.log_msg.emit(
+            f"\n{prefix}[③ 엑셀 생성 + 그래프 그리기 시작] {os.path.basename(csv_path)} "
+            f"(선택 항목 {len(self.selected_cols)}개, 집계: {agg_label})"
+        )
 
-            # 통계·연료비 계산용 핵심 시그널은 선택 항목에 없더라도 CSV 전체에서 자동 탐색해 보조 로드
-            auto_fuel_raw = find_signal_col(selected_signal_cols, "fuel") or find_signal_col(all_header_cols, "fuel")
-            auto_spd_raw = find_signal_col(selected_signal_cols, "speed") or find_signal_col(all_header_cols, "speed")
-            auto_rpm_raw = find_signal_col(selected_signal_cols, "rpm") or find_signal_col(all_header_cols, "rpm")
-            auto_mot_raw = find_signal_col(selected_signal_cols, "motor") or find_signal_col(all_header_cols, "motor")
-            auto_soc_raw = find_signal_col(selected_signal_cols, "soc") or find_signal_col(all_header_cols, "soc")
+        all_header_cols = list(read_csv_flexible(csv_path, nrows=0).columns)
+        if not all_header_cols:
+            raise RuntimeError("CSV 헤더가 비어 있습니다.")
+        time_col = self.time_col if self.time_col in all_header_cols else (detect_time_column(all_header_cols) or all_header_cols[0])
+        selected_signal_cols = [c for c in self.selected_cols if c != time_col and c in all_header_cols]
+        if not selected_signal_cols:
+            raise RuntimeError("선택한 차량 데이터 항목이 이 CSV 파일에 없습니다.")
 
-            aux_cols = [
-                c for c in (auto_fuel_raw, auto_spd_raw, auto_rpm_raw, auto_mot_raw, auto_soc_raw)
-                if c and c != self.time_col and c not in selected_signal_cols
-            ]
-            # 중복 제거(순서 유지)
-            aux_cols = list(dict.fromkeys(aux_cols))
+        # 통계·연료비 계산용 핵심 시그널은 선택 항목에 없더라도 CSV 전체에서 자동 탐색해 보조 로드
+        auto_fuel_raw = find_signal_col(selected_signal_cols, "fuel") or find_signal_col(all_header_cols, "fuel")
+        auto_spd_raw = find_signal_col(selected_signal_cols, "speed") or find_signal_col(all_header_cols, "speed")
+        auto_rpm_raw = find_signal_col(selected_signal_cols, "rpm") or find_signal_col(all_header_cols, "rpm")
+        auto_mot_raw = find_signal_col(selected_signal_cols, "motor") or find_signal_col(all_header_cols, "motor")
+        auto_soc_raw = find_signal_col(selected_signal_cols, "soc") or find_signal_col(all_header_cols, "soc")
 
-            use_cols = [self.time_col] + selected_signal_cols + aux_cols
-            df = read_csv_flexible(self.csv_path, usecols=use_cols)
-            for col in use_cols:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-            df = df.dropna(subset=[self.time_col])
+        aux_cols = [
+            c for c in (auto_fuel_raw, auto_spd_raw, auto_rpm_raw, auto_mot_raw, auto_soc_raw)
+            if c and c != time_col and c not in selected_signal_cols
+        ]
+        # 중복 제거(순서 유지)
+        aux_cols = list(dict.fromkeys(aux_cols))
 
-            if df.empty:
-                raise RuntimeError("CSV에 유효한 수치 데이터가 없습니다.")
+        use_cols = [time_col] + selected_signal_cols + aux_cols
+        df = read_csv_flexible(csv_path, usecols=use_cols)
+        for col in use_cols:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        df = df.dropna(subset=[time_col])
 
-            self.progress.emit("3단계: 데이터 집계 및 정리 중...", 35)
-            signal_raw_cols = selected_signal_cols
-            all_metric_cols = signal_raw_cols + aux_cols
+        if df.empty:
+            raise RuntimeError("CSV에 유효한 수치 데이터가 없습니다.")
 
-            if agg_sec is not None:
-                bucket = np.floor(df[self.time_col] / agg_sec + 1e-9).astype(np.int64)
-                if agg_sec >= 1.0:
-                    df["_agg_t"] = bucket * int(round(agg_sec))
-                    time_fmt = "#,##0"
-                else:
-                    df["_agg_t"] = np.round(bucket * agg_sec, 1)
-                    time_fmt = "0.0"
-                grouped_all = df.groupby("_agg_t", as_index=False)[all_metric_cols].mean()
-                summary = grouped_all[["_agg_t"] + signal_raw_cols].copy()
-                metric_df = grouped_all.rename(columns={"_agg_t": "_time_val"})
+        self._emit_step("3단계: 데이터 집계 및 정리 중...", 35, file_idx, total_files, is_batch)
+        signal_raw_cols = selected_signal_cols
+        all_metric_cols = signal_raw_cols + aux_cols
+
+        if agg_sec is not None:
+            bucket = np.floor(df[time_col] / agg_sec + 1e-9).astype(np.int64)
+            if agg_sec >= 1.0:
+                df["_agg_t"] = bucket * int(round(agg_sec))
+                time_fmt = "#,##0"
             else:
-                summary = df[[self.time_col] + signal_raw_cols].copy().reset_index(drop=True)
-                metric_df = df[[self.time_col] + all_metric_cols].copy().reset_index(drop=True)
-                metric_df = metric_df.rename(columns={self.time_col: "_time_val"})
-                time_fmt = "0.00"
+                df["_agg_t"] = np.round(bucket * agg_sec, 1)
+                time_fmt = "0.0"
+            grouped_all = df.groupby("_agg_t", as_index=False)[all_metric_cols].mean()
+            summary = grouped_all[["_agg_t"] + signal_raw_cols].copy()
+            metric_df = grouped_all.rename(columns={"_agg_t": "_time_val"})
+        else:
+            summary = df[[time_col] + signal_raw_cols].copy().reset_index(drop=True)
+            metric_df = df[[time_col] + all_metric_cols].copy().reset_index(drop=True)
+            metric_df = metric_df.rename(columns={time_col: "_time_val"})
+            time_fmt = "0.00"
+
+        return self._build_excel_from_summary(
+            csv_path=csv_path,
+            summary=summary,
+            metric_df=metric_df,
+            signal_raw_cols=signal_raw_cols,
+            time_fmt=time_fmt,
+            agg_label=agg_label,
+            agg_sec=agg_sec,
+            auto_fuel_raw=auto_fuel_raw,
+            auto_spd_raw=auto_spd_raw,
+            auto_rpm_raw=auto_rpm_raw,
+            auto_mot_raw=auto_mot_raw,
+            auto_soc_raw=auto_soc_raw,
+            file_idx=file_idx,
+            total_files=total_files,
+            is_batch=is_batch,
+        )
+
+    def _build_excel_from_summary(
+        self,
+        csv_path: str,
+        summary: pd.DataFrame,
+        metric_df: pd.DataFrame,
+        signal_raw_cols: list[str],
+        time_fmt: str,
+        agg_label: str,
+        agg_sec: float | None,
+        auto_fuel_raw: str | None,
+        auto_spd_raw: str | None,
+        auto_rpm_raw: str | None,
+        auto_mot_raw: str | None,
+        auto_soc_raw: str | None,
+        file_idx: int,
+        total_files: int,
+        is_batch: bool,
+    ) -> dict:
+        if True:
+            self.csv_path = csv_path
 
             # 한글 표시명 및 서식 매핑 (엑셀·그래프에는 한글 이름만 사용, 중복 시 번호로 구분)
             col_meta = []  # (raw_name, display_name, num_fmt, rnd, hex_color)
@@ -2716,7 +2943,7 @@ class CSVToExcelChartWorker(QThread):
 
             out_xlsx = os.path.splitext(self.csv_path)[0] + ".xlsx"
 
-            self.progress.emit("3단계: 엑셀 워크시트 작성 중...", 52)
+            self._emit_step("3단계: 엑셀 워크시트 작성 중...", 52, file_idx, total_files, is_batch)
             wb = openpyxl.Workbook()
             ws = wb.active
             ws.title = "요약"
@@ -2778,7 +3005,7 @@ class CSVToExcelChartWorker(QThread):
                 ws.column_dimensions[get_column_letter(c_idx)].width = 11.5
 
             # 차트 생성
-            self.progress.emit("3단계: 엑셀 시계열 및 2중 축 차트 생성 중...", 72)
+            self._emit_step("3단계: 엑셀 시계열 및 2중 축 차트 생성 중...", 72, file_idx, total_files, is_batch)
             max_row = len(summary) + 1
             cats = Reference(ws, min_col=1, min_row=2, max_row=max_row)
             tick_skip = compute_tick_skip(len(summary))
@@ -2824,23 +3051,23 @@ class CSVToExcelChartWorker(QThread):
                     seen_dual_pairs.add((raw1, raw2))
                     idx1 = signal_raw_cols.index(raw1)
                     idx2 = signal_raw_cols.index(raw2)
-                    disp1, color1 = col_meta[idx1][1], col_meta[idx1][4]
-                    disp2, color2 = col_meta[idx2][1], col_meta[idx2][4]
-                    if color1 == color2:
-                        color2 = "DC2626" if color1 != "DC2626" else "1D4ED8"
+                    disp1 = col_meta[idx1][1]
+                    disp2 = col_meta[idx2][1]
+                    # 2중 축 차트 색상 고정: 왼쪽(주축) 파랑색, 오른쪽(보조축) 빨강색
+                    color1 = "1D4ED8"
+                    color2 = "DC2626"
                     dual_labels_list.append((disp1, disp2, color1, color2))
 
                     c1 = LineChart()
                     c1.title = f"{disp1} vs {disp2} (2중 축)"
                     c1.title.overlay = False
-                    c1.x_axis.title = time_label
-                    c1.x_axis.title.overlay = False
+                    c1.x_axis.title = make_styled_axis_title(time_label, "1F2937", bold=True, size_pt=10)
                     c1.x_axis.tickLblSkip = tick_skip
                     c1.x_axis.tickMarkSkip = tick_skip
                     c1.x_axis.majorGridlines = make_dashed_gridlines()
                     c1.x_axis.delete = False
-                    c1.y_axis.title = disp1
-                    c1.y_axis.title.overlay = False
+                    c1.y_axis.title = make_styled_axis_title(disp1, color1, bold=True, size_pt=10)
+                    c1.y_axis.txPr = make_axis_tick_text_props(color1, bold=True, size_pt=9)
                     c1.y_axis.majorGridlines = make_dashed_gridlines()
                     c1.y_axis.delete = False
                     c1.width = 24.5
@@ -2855,8 +3082,8 @@ class CSVToExcelChartWorker(QThread):
 
                     c2 = LineChart()
                     c2.y_axis.axId = 200
-                    c2.y_axis.title = disp2
-                    c2.y_axis.title.overlay = False
+                    c2.y_axis.title = make_styled_axis_title(disp2, color2, bold=True, size_pt=10)
+                    c2.y_axis.txPr = make_axis_tick_text_props(color2, bold=True, size_pt=9)
                     c2.y_axis.majorGridlines = None
                     c2.y_axis.crosses = "max"
                     c2.y_axis.delete = False
@@ -2875,7 +3102,12 @@ class CSVToExcelChartWorker(QThread):
             stats_rows = []
             for raw_name, disp, _, _, _ in col_meta:
                 s = summary[disp].dropna()
-                unit = disp[disp.find("(") + 1:disp.find(")")] if ("(" in disp and ")" in disp) else "-"
+                if "[" in disp and "]" in disp and disp.find("[") < disp.find("]"):
+                    unit = disp[disp.find("[") + 1:disp.find("]")]
+                elif "(" in disp and ")" in disp and disp.find("(") < disp.find(")"):
+                    unit = disp[disp.find("(") + 1:disp.find(")")]
+                else:
+                    unit = "-"
                 if len(s) > 0:
                     stats_rows.append(
                         {
@@ -2986,7 +3218,7 @@ class CSVToExcelChartWorker(QThread):
             }
 
             if self.include_summary:
-                self.progress.emit("3단계: 엑셀 하단 기초 통계·공회전 요약 작성 중...", 86)
+                self._emit_step("3단계: 엑셀 하단 기초 통계·공회전 요약 작성 중...", 86, file_idx, total_files, is_batch)
                 sr = row_anchor
                 table_end_col = chart_col + 10
 
@@ -3058,7 +3290,7 @@ class CSVToExcelChartWorker(QThread):
                 if ws.row_dimensions[r].height is None:
                     ws.row_dimensions[r].height = 15.5
 
-            self.progress.emit("3단계: 엑셀 파일 저장 중...", 95)
+            self._emit_step("3단계: 엑셀 파일 저장 중...", 95, file_idx, total_files, is_batch)
             wb.save(out_xlsx)
 
             chart_cnt = len(ws._charts)
@@ -3069,22 +3301,67 @@ class CSVToExcelChartWorker(QThread):
             if idle_summary:
                 self.log_msg.emit(f"     {idle_summary}")
 
-            self.progress.emit("③ 엑셀 파일 생성 및 그래프 그리기가 완료되었습니다!", 100)
-            self.finished_ok.emit(
-                {
-                    "xlsx_path": out_xlsx,
-                    "summary_df": summary,
-                    "time_label": time_label,
-                    "col_meta": col_meta,
-                    "dual_labels": dual_labels,
-                    "dual_labels_list": dual_labels_list,
-                    "stats_rows": stats_rows,
-                    "idle_summary": idle_summary,
-                    "fuel_metrics": fuel_metrics,
-                    "chart_count": chart_cnt,
-                    "total_span_s": total_span_s,
-                }
+            return {
+                "xlsx_path": out_xlsx,
+                "summary_df": summary,
+                "time_label": time_label,
+                "col_meta": col_meta,
+                "dual_labels": dual_labels,
+                "dual_labels_list": dual_labels_list,
+                "stats_rows": stats_rows,
+                "idle_summary": idle_summary,
+                "fuel_metrics": fuel_metrics,
+                "chart_count": chart_cnt,
+                "total_span_s": total_span_s,
+            }
+
+    def run(self):
+        try:
+            if not self.csv_paths:
+                raise RuntimeError("변환할 .csv 파일이 없습니다.")
+            total_files = len(self.csv_paths)
+            is_batch = self.from_folder or total_files > 1
+
+            if not is_batch:
+                res = self._convert_single_csv(self.csv_paths[0], 0, 1, False)
+                res["batch_mode"] = False
+                res["out_xlsxs"] = [res["xlsx_path"]]
+                res["failed_items"] = []
+                self.progress.emit("③ 엑셀 파일 생성 및 그래프 그리기가 완료되었습니다!", 100)
+                self.finished_ok.emit(res)
+                return
+
+            self.log_msg.emit(f"\n[③ CSV → 엑셀 일괄 변환 시작] 총 {total_files}개 파일")
+            out_xlsxs: list[str] = []
+            failed_items: list[tuple[str, str]] = []
+            last_res: dict | None = None
+
+            for idx, csv_p in enumerate(self.csv_paths):
+                try:
+                    res = self._convert_single_csv(csv_p, idx, total_files, True)
+                    out_xlsxs.append(res["xlsx_path"])
+                    last_res = res
+                except Exception as exc:
+                    failed_items.append((csv_p, str(exc)))
+                    self.log_msg.emit(f"  [오류] {os.path.basename(csv_p)} 변환 실패: {exc}")
+
+            if last_res is None:
+                preview = "\n".join(f"- {os.path.basename(p)}: {m}" for p, m in failed_items[:5])
+                raise RuntimeError(f"모든 CSV 파일의 엑셀 변환에 실패했습니다.\n{preview}")
+
+            last_res["batch_mode"] = True
+            last_res["out_xlsxs"] = out_xlsxs
+            last_res["failed_items"] = failed_items
+            self.log_msg.emit(
+                f"\n[③ CSV → 엑셀 일괄 변환 완료] 성공 {len(out_xlsxs)}개 / 실패 {len(failed_items)}개"
             )
+            self.progress.emit(
+                f"③ 엑셀 일괄 변환 완료 ({len(out_xlsxs)}개 성공"
+                + (f", {len(failed_items)}개 실패" if failed_items else "")
+                + ")",
+                100,
+            )
+            self.finished_ok.emit(last_res)
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -3092,10 +3369,14 @@ class CSVToExcelChartWorker(QThread):
 # =============================================================================
 # 메인 PyQt6 윈도우
 # =============================================================================
+APP_VERSION = "V0.2"
+COPYRIGHT_TEXT = "Copyright @ 2026 알오씨오토시스템(주) All rights reserved."
+
+
 class BLFAnalyzerWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("차량 평가 데이터 분석기")
+        self.setWindowTitle(f"차량 평가 데이터 분석기 {APP_VERSION}")
         self.resize(1240, 880)
         self.setMinimumSize(1020, 760)
         self.setAcceptDrops(True)
@@ -3118,6 +3399,7 @@ class BLFAnalyzerWindow(QMainWindow):
         self.csv_columns: list[str] = []
         self.time_col: str = "Time_s"
         self._updating_list = False
+        self.active_core_preset_signals: list[str] | None = None
         self._worker: QThread | None = None
         self.dbc_units: dict[str, str] = {}
         self._dbc_units_dir: str = ""
@@ -3310,7 +3592,7 @@ class BLFAnalyzerWindow(QMainWindow):
         h_lay = QHBoxLayout(header)
         h_lay.setContentsMargins(18, 0, 18, 0)
 
-        lbl_title = QLabel("차량 평가 데이터 분석기")
+        lbl_title = QLabel(f"차량 평가 데이터 분석기  {APP_VERSION}")
         lbl_title.setStyleSheet("color: #FFFFFF; font-size: 13.5pt; font-weight: bold;")
         h_lay.addWidget(lbl_title)
         h_lay.addStretch()
@@ -3425,11 +3707,16 @@ class BLFAnalyzerWindow(QMainWindow):
         csv_row = QHBoxLayout()
         csv_row.addWidget(QLabel("CSV:"))
         self.ed_csv = QLineEdit()
-        self.ed_csv.setPlaceholderText("② BLF 변환 후 자동 연결되거나 기존 CSV를 불러오세요")
+        self.ed_csv.setPlaceholderText("② BLF 변환 후 자동 연결되거나 기존 CSV 파일/폴더를 선택하세요")
         csv_row.addWidget(self.ed_csv, 1)
         self.btn_browse_csv = QPushButton("CSV 열기")
+        self.btn_browse_csv.setToolTip("단일 .csv 파일을 선택합니다 (해당 파일만 엑셀 변환)")
         self.btn_browse_csv.clicked.connect(self._browse_csv)
         csv_row.addWidget(self.btn_browse_csv)
+        self.btn_browse_csv_dir = QPushButton("폴더 찾기")
+        self.btn_browse_csv_dir.setToolTip(".csv 파일들이 들어있는 폴더를 선택합니다 (폴더 내 모든 .csv 파일을 순서대로 엑셀 변환)")
+        self.btn_browse_csv_dir.clicked.connect(self._browse_csv_dir)
+        csv_row.addWidget(self.btn_browse_csv_dir)
         l_lay.addLayout(csv_row)
 
         # 검색 & 선택 보조 버튼
@@ -3821,6 +4108,11 @@ class BLFAnalyzerWindow(QMainWindow):
         self.lbl_status = QLabel("준비 완료 — VSB, BLF 또는 CSV 파일을 선택해 주세요.")
         self.lbl_status.setStyleSheet("color: #1E3A5F; font-weight: 600;")
         prog_row.addWidget(self.lbl_status, 1)
+
+        self.lbl_copyright = QLabel(COPYRIGHT_TEXT)
+        self.lbl_copyright.setStyleSheet("color: #64748B; font-size: 8.5pt; font-style: italic;")
+        self.lbl_copyright.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        prog_row.addWidget(self.lbl_copyright)
         b_lay.addLayout(prog_row)
 
         # 작업 중 잠금 대상 위젯
@@ -3830,7 +4122,7 @@ class BLFAnalyzerWindow(QMainWindow):
             self.ed_dbc, self.btn_browse_dbc,
             self.rb_100ms, self.rb_500ms, self.rb_1s, self.rb_raw,
             self.btn_run_csv,
-            self.ed_csv, self.btn_browse_csv,
+            self.ed_csv, self.btn_browse_csv, self.btn_browse_csv_dir,
             self.ed_search, self.btn_sel_core, self.btn_sel_all, self.btn_sel_none, self.btn_edit_name,
             self.list_signals,
             self.rb_agg_0_1s, self.rb_agg_0_5s, self.rb_agg_1s, self.rb_agg_5s, self.rb_agg_10s, self.rb_agg_raw,
@@ -3970,6 +4262,7 @@ class BLFAnalyzerWindow(QMainWindow):
             elif os.path.isdir(ap):
                 vsb_files = _find_vsb_files_in_dir(ap)
                 blf_files = _find_blf_files_in_dir(ap)
+                csv_files = _find_csv_files_in_dir(ap)
                 dbc_cnt = len(glob.glob(os.path.join(ap, "*.dbc")))
                 if vsb_files:
                     self._set_vsb_dir(ap)
@@ -3988,7 +4281,16 @@ class BLFAnalyzerWindow(QMainWindow):
                             0,
                         )
                     handled = True
-                if dbc_cnt > 0 or (not vsb_files and not blf_files):
+                if csv_files:
+                    self._set_csv_dir(ap, load_cols=True)
+                    self.log(f"[드래그 입력] CSV 폴더: {ap} (.csv {len(csv_files)}개)")
+                    if not vsb_files and not blf_files:
+                        self.set_status(
+                            f"CSV 폴더가 입력되었습니다 (.csv {len(csv_files)}개). 차량 데이터를 선택하고 [③ 엑셀 생성 + 그래프 그리기]를 눌러주세요.",
+                            0,
+                        )
+                    handled = True
+                if dbc_cnt > 0 or (not vsb_files and not blf_files and not csv_files):
                     self.ed_dbc.setText(ap)
                     self.log(f"[드래그 입력] DBC 폴더: {ap} (.dbc {dbc_cnt}개)")
                     if self.list_signals.count() > 0:
@@ -3997,7 +4299,7 @@ class BLFAnalyzerWindow(QMainWindow):
                     handled = True
 
         if not handled:
-            QMessageBox.warning(self, "파일 형식 확인", ".vsb 파일/폴더, .blf 파일/폴더, .csv 파일 또는 DBC 폴더를 선택해 주세요.")
+            QMessageBox.warning(self, "파일 형식 확인", ".vsb 파일/폴더, .blf 파일/폴더, .csv 파일/폴더 또는 DBC 폴더를 선택해 주세요.")
 
     def _dir_from_edit(self, line_edit: QLineEdit) -> str:
         cur = line_edit.text().strip()
@@ -4015,7 +4317,109 @@ class BLFAnalyzerWindow(QMainWindow):
     def _blf_start_dir(self) -> str:
         return self._dir_from_edit(self.ed_blf)
 
-    def _auto_detect_dbc_for_dir(self, base_dir: str):
+    def _csv_start_dir(self) -> str:
+        return self._dir_from_edit(self.ed_csv)
+
+    _VEHICLE_DIR_DBC_RE = re.compile(
+        r"^(\d{4})_([^_]+)_([^_]+)_([^_]+)_([^_]+)_([^_]+)_(\d{6})(?:_(.+))?$"
+    )
+
+    def _collect_dbc_roots(self, base_dir: str) -> list[str]:
+        """base_dir 및 실행 위치 상위 경로에서 DBC 루트 폴더 후보들을 순서대로 찾는다."""
+        roots: list[str] = []
+        seen: set[str] = set()
+
+        def _add(path: str):
+            if not path:
+                return
+            ap = os.path.abspath(path)
+            key = os.path.normcase(ap)
+            if key not in seen and os.path.isdir(ap):
+                seen.add(key)
+                roots.append(ap)
+
+        for start, depth in ((base_dir, 4), (self.script_dir, 3)):
+            if not start:
+                continue
+            cur = os.path.abspath(start)
+            for _ in range(depth):
+                _add(os.path.join(cur, "DBC"))
+                _add(os.path.join(cur, "VehicleDB", "DBC"))
+                parent = os.path.dirname(cur)
+                if not parent or parent == cur:
+                    break
+                cur = parent
+        return roots
+
+    def _resolve_dbc_subfolder_for_dir(self, base_dir: str) -> tuple[str, str]:
+        """차량 폴더 이름의 DBC 폴더명(예: 믹서360V)으로 DBC 하위 폴더 경로를 찾는다.
+
+        반환값: (매칭된 DBC 폴더 절대경로, 매칭된 DBC 폴더명). 찾지 못하면 ("", "").
+        """
+        if not base_dir:
+            return "", ""
+        abs_dir = os.path.abspath(base_dir)
+        dbc_roots = self._collect_dbc_roots(abs_dir)
+        if not dbc_roots:
+            return "", ""
+
+        folder_names = [os.path.basename(abs_dir)]
+        parent_name = os.path.basename(os.path.dirname(abs_dir))
+        if parent_name and parent_name not in folder_names:
+            folder_names.append(parent_name)
+
+        # 1) 표준 폴더 규칙(id_차량명_제조사_대상_구분_DBC_yymmdd[_설명])에서 DBC 폴더명 추출
+        for fname in folder_names:
+            m = self._VEHICLE_DIR_DBC_RE.match(fname)
+            if not m:
+                continue
+            dbc_name = m.group(6).strip()
+            if not dbc_name:
+                continue
+            for root in dbc_roots:
+                direct = os.path.join(root, dbc_name)
+                if os.path.isdir(direct) and glob.glob(os.path.join(direct, "*.dbc")):
+                    return os.path.abspath(direct), dbc_name
+                # 대소문자 차이 허용
+                try:
+                    for entry in os.listdir(root):
+                        if entry.lower() == dbc_name.lower():
+                            cand = os.path.join(root, entry)
+                            if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
+                                return os.path.abspath(cand), entry
+                except OSError:
+                    pass
+
+        # 2) 보조 매칭: 폴더명의 '_' 토큰과 DBC 루트 하위 폴더명이 정확히 일치하는 경우
+        for fname in folder_names:
+            tokens = [t.strip() for t in fname.split("_") if t.strip()]
+            if len(tokens) < 2:
+                continue
+            token_lowers = {t.lower() for t in tokens}
+            for root in dbc_roots:
+                try:
+                    for entry in sorted(os.listdir(root)):
+                        if entry.lower() in token_lowers:
+                            cand = os.path.join(root, entry)
+                            if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
+                                return os.path.abspath(cand), entry
+                except OSError:
+                    pass
+
+        return "", ""
+
+    def _auto_detect_dbc_for_dir(self, base_dir: str) -> str:
+        # 1순위: 폴더 이름에 포함된 DBC 폴더명(예: 믹서360V)으로 자동 매칭
+        matched_dir, matched_name = self._resolve_dbc_subfolder_for_dir(base_dir)
+        if matched_dir:
+            prev = os.path.abspath(self.ed_dbc.text().strip()) if self.ed_dbc.text().strip() else ""
+            self.ed_dbc.setText(matched_dir)
+            if os.path.normcase(prev) != os.path.normcase(matched_dir):
+                cnt = len(glob.glob(os.path.join(matched_dir, "*.dbc")))
+                self.log(f"[DBC 자동 매칭] 폴더명 '{matched_name}' → {matched_dir} (.dbc {cnt}개)")
+            return matched_dir
+
+        # 2순위: 기존 인근 DBC 폴더 탐색
         for cand in [
             os.path.join(base_dir, "DBC"),
             os.path.join(os.path.dirname(base_dir), "DBC"),
@@ -4024,8 +4428,10 @@ class BLFAnalyzerWindow(QMainWindow):
             self.script_dir,
         ]:
             if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
-                self.ed_dbc.setText(os.path.abspath(cand))
-                break
+                ap = os.path.abspath(cand)
+                self.ed_dbc.setText(ap)
+                return ap
+        return ""
 
     def _set_vsb(self, vsb_path: str):
         self.ed_vsb.setText(vsb_path)
@@ -4058,17 +4464,8 @@ class BLFAnalyzerWindow(QMainWindow):
         self.xlsx_path = os.path.join(blf_dir, f"{stem}.xlsx")
         self.btn_open_xlsx.setEnabled(os.path.isfile(self.xlsx_path))
 
-        # 인근 DBC 폴더 자동 탐색
-        for cand in [
-            os.path.join(blf_dir, "DBC"),
-            os.path.join(os.path.dirname(blf_dir), "DBC"),
-            blf_dir,
-            os.path.join(self.script_dir, "DBC"),
-            self.script_dir,
-        ]:
-            if os.path.isdir(cand) and glob.glob(os.path.join(cand, "*.dbc")):
-                self.ed_dbc.setText(os.path.abspath(cand))
-                break
+        # 폴더명 기반 DBC 폴더 자동 매칭 및 인근 DBC 폴더 탐색
+        self._auto_detect_dbc_for_dir(blf_dir)
 
         # 동일 이름의 CSV가 이미 존재하면 아래 박스에 채우고 컬럼 자동 로드
         if os.path.isfile(csv_path):
@@ -4090,6 +4487,16 @@ class BLFAnalyzerWindow(QMainWindow):
         self.btn_open_xlsx.setEnabled(os.path.isfile(self.xlsx_path))
         if load_cols and os.path.isfile(csv_path):
             self._load_csv_columns(csv_path)
+
+    def _set_csv_dir(self, csv_dir: str, load_cols: bool = True) -> list[str]:
+        self.ed_csv.setText(csv_dir)
+        self.xlsx_path = ""
+        self.btn_open_xlsx.setEnabled(False)
+        self._auto_detect_dbc_for_dir(csv_dir)
+        csv_files = _find_csv_files_in_dir(csv_dir)
+        if load_cols and csv_files:
+            self._load_csv_columns(csv_files[0])
+        return csv_files
 
     def _browse_vsb(self):
         start_dir = self._vsb_start_dir()
@@ -4159,12 +4566,31 @@ class BLFAnalyzerWindow(QMainWindow):
                 self._refresh_list_labels()
 
     def _browse_csv(self):
-        start_dir = os.path.dirname(self.ed_csv.text()) if self.ed_csv.text() else self.script_dir
+        start_dir = self._csv_start_dir()
         p, _ = QFileDialog.getOpenFileName(self, "CSV 파일 선택", start_dir, "CSV 파일 (*.csv);;모든 파일 (*.*)")
         if p:
             ap = os.path.abspath(p)
             self._set_csv(ap, load_cols=True)
             self.log(f"[파일 선택] CSV: {ap}")
+
+    def _browse_csv_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "CSV 파일이 들어있는 폴더 선택", self._csv_start_dir())
+        if not d:
+            return
+        ad = os.path.abspath(d)
+        csv_files = _find_csv_files_in_dir(ad)
+        if not csv_files:
+            QMessageBox.warning(self, "CSV 없음", f"선택한 폴더에 .csv 파일이 없습니다:\n{ad}")
+            return
+        self._set_csv_dir(ad, load_cols=True)
+        preview = ", ".join(os.path.basename(p) for p in csv_files[:5])
+        if len(csv_files) > 5:
+            preview += f" 외 {len(csv_files) - 5}개"
+        self.log(f"[폴더 선택] CSV 폴더: {ad} (.csv {len(csv_files)}개: {preview})")
+        self.set_status(
+            f"CSV 폴더가 선택되었습니다 (.csv {len(csv_files)}개). 차량 데이터를 선택하고 [③ 엑셀 생성 + 그래프 그리기]를 눌러주세요.",
+            0,
+        )
 
     def _open_output_folder(self):
         target = (
@@ -4227,10 +4653,13 @@ class BLFAnalyzerWindow(QMainWindow):
         self._dbc_units_dir = dbc_dir
 
     def _get_korean_display_name(self, raw_col: str) -> str:
-        """엑셀/그래프 출력에 사용할 간략한 한글 이름을 반환합니다."""
+        """엑셀/그래프 출력에 사용할 표시명을 반환합니다.
+
+        사용자 직접 편집명 -> 하드코딩된 CSV 이름 변경 매핑 -> 기존 컬럼명 그대로 순으로 적용합니다.
+        """
         if raw_col in self.custom_names and self.custom_names[raw_col]:
             return self.custom_names[raw_col]
-        return auto_korean_signal_name(raw_col, self.dbc_units.get(raw_col, ""))
+        return resolve_csv_rename(raw_col)
 
     def _format_list_label(self, raw_col: str) -> str:
         """GUI 선택 목록 표시용: '한글명  (원본영문명)' 형식."""
@@ -4291,13 +4720,18 @@ class BLFAnalyzerWindow(QMainWindow):
             return
 
         self._ensure_dbc_units_loaded()
+        self.active_core_preset_signals = None
         self.time_col = detect_time_column(header_cols) or header_cols[0]
-        self.csv_columns = [c for c in header_cols if c != self.time_col]
+        raw_cols = [c for c in header_cols if c != self.time_col]
+        self.csv_columns = sort_columns_with_priority(raw_cols)
 
         self._updating_list = True
         self.list_signals.clear()
 
-        has_known_core = any(c in self.csv_columns for c in DEFAULT_CORE_SIGNALS)
+        has_known_core = any(
+            (c in DEFAULT_CORE_SIGNALS or _extract_signal_basename(c) in DEFAULT_CORE_SIGNALS)
+            for c in self.csv_columns
+        )
         for idx, col in enumerate(self.csv_columns):
             label = self._format_list_label(col)
             item = QListWidgetItem(label)
@@ -4305,7 +4739,7 @@ class BLFAnalyzerWindow(QMainWindow):
             item.setData(Qt.ItemDataRole.UserRole, col)
 
             if has_known_core:
-                checked = col in DEFAULT_CORE_SIGNALS
+                checked = (col in DEFAULT_CORE_SIGNALS) or (_extract_signal_basename(col) in DEFAULT_CORE_SIGNALS)
             else:
                 checked = idx < 4
             item.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
@@ -4346,7 +4780,9 @@ class BLFAnalyzerWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
-        chosen = set(dlg.get_selected_signals())
+        chosen_list = list(dlg.get_selected_signals())
+        chosen = set(chosen_list)
+        self.active_core_preset_signals = chosen_list
         self._updating_list = True
         for i in range(self.list_signals.count()):
             item = self.list_signals.item(i)
@@ -4365,6 +4801,7 @@ class BLFAnalyzerWindow(QMainWindow):
             self.show_toast(f"핵심 항목 {len(chosen)}개 채널 적용 완료", 2500)
 
     def _set_visible_checked(self, checked: bool):
+        self.active_core_preset_signals = None
         self._updating_list = True
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         for i in range(self.list_signals.count()):
@@ -4375,6 +4812,7 @@ class BLFAnalyzerWindow(QMainWindow):
         self._update_selection_summary_and_combos()
 
     def _set_all_checked(self, checked: bool):
+        self.active_core_preset_signals = None
         self._updating_list = True
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         for i in range(self.list_signals.count()):
@@ -4384,6 +4822,7 @@ class BLFAnalyzerWindow(QMainWindow):
 
     def _on_signal_item_changed(self, _item: QListWidgetItem):
         if not self._updating_list:
+            self.active_core_preset_signals = None
             self._update_selection_summary_and_combos()
 
     def _get_selected_signals(self) -> list[str]:
@@ -4636,6 +5075,11 @@ class BLFAnalyzerWindow(QMainWindow):
             QMessageBox.warning(self, "경로 확인", "변환할 .blf 파일 또는 .blf 폴더를 먼저 선택해 주세요.")
             return
         if not dbc_dir or not os.path.isdir(dbc_dir):
+            base_dir = blf_target if os.path.isdir(blf_target) else os.path.dirname(blf_target)
+            if base_dir and os.path.isdir(base_dir):
+                self._auto_detect_dbc_for_dir(base_dir)
+                dbc_dir = self.ed_dbc.text().strip()
+        if not dbc_dir or not os.path.isdir(dbc_dir):
             QMessageBox.warning(self, "폴더 확인", ".dbc 파일이 들어있는 폴더를 선택해 주세요.")
             return
 
@@ -4678,9 +5122,12 @@ class BLFAnalyzerWindow(QMainWindow):
 
     def _on_step1_done(self, out_csvs: list, _rows: int, _cols: int, _out_mb: float, _err_cnt: int, failed_items: list):
         self.set_busy(False)
-        if out_csvs:
-            self._set_csv(out_csvs[0], load_cols=True)
         is_batch = getattr(self, "_step1_is_batch", False) or len(out_csvs) > 1 or bool(failed_items)
+        if out_csvs:
+            if is_batch:
+                self._set_csv_dir(os.path.dirname(out_csvs[0]), load_cols=True)
+            else:
+                self._set_csv(out_csvs[0], load_cols=True)
         if is_batch:
             if failed_items:
                 fail_preview = "\n".join(f"- {os.path.basename(p)}: {msg}" for p, msg in failed_items[:10])
@@ -4701,12 +5148,29 @@ class BLFAnalyzerWindow(QMainWindow):
     def _run_step2_excel_and_chart(self):
         if self._worker and self._worker.isRunning():
             return
-        csv_path = self.ed_csv.text().strip()
-        if not csv_path or not os.path.isfile(csv_path):
-            QMessageBox.warning(self, "CSV 확인", "먼저 ② BLF → CSV 변환을 실행하거나 기존 CSV 파일을 열어 주세요.")
+        csv_target = self.ed_csv.text().strip()
+        if not csv_target:
+            QMessageBox.warning(self, "CSV 확인", "먼저 ② BLF → CSV 변환을 실행하거나 기존 CSV 파일 또는 폴더를 선택해 주세요.")
+            return
+
+        if os.path.isdir(csv_target):
+            csv_files = _find_csv_files_in_dir(csv_target)
+            if not csv_files:
+                QMessageBox.warning(self, "CSV 없음", f"선택한 폴더에 .csv 파일이 없습니다:\n{csv_target}")
+                return
+            csv_input: str | list[str] = csv_files
+            from_folder = True
+        elif os.path.isfile(csv_target):
+            csv_input = csv_target
+            from_folder = False
+        else:
+            QMessageBox.warning(self, "CSV 확인", "선택한 .csv 파일 또는 폴더를 찾을 수 없습니다.")
             return
 
         selected = self._get_selected_signals()
+        if from_folder and self.active_core_preset_signals:
+            # 핵심 항목 프리셋이 활성화된 상태에서 폴더 일괄 변환 시 프리셋 기준 전체 항목 전달
+            selected = list(dict.fromkeys(list(self.active_core_preset_signals) + selected))
         if not selected:
             QMessageBox.warning(self, "항목 선택 확인", "엑셀과 그래프로 만들 차량 데이터를 1개 이상 선택해 주세요.")
             return
@@ -4732,7 +5196,7 @@ class BLFAnalyzerWindow(QMainWindow):
 
         self.set_busy(True)
         self._worker = CSVToExcelChartWorker(
-            csv_path=csv_path,
+            csv_path=csv_input,
             time_col=self.time_col,
             selected_cols=selected,
             agg_mode=agg_mode,
@@ -4741,6 +5205,7 @@ class BLFAnalyzerWindow(QMainWindow):
             display_name_map=display_name_map,
             dbc_units=self.dbc_units,
             dual_axis_pairs=dual_pairs,
+            from_folder=from_folder,
         )
         self._worker.progress.connect(self.set_status)
         self._worker.log_msg.connect(self.log)
@@ -4754,7 +5219,23 @@ class BLFAnalyzerWindow(QMainWindow):
         self._render_in_app_charts(result)
         self._populate_stats_table(result)
         self.tabs.setCurrentIndex(0)  # 그래프 미리보기 탭 자동 전환
-        self.show_toast("엑셀 그래프 생성 완료", 3000)
+        if result.get("batch_mode"):
+            out_xlsxs = result.get("out_xlsxs") or [self.xlsx_path]
+            failed_items = result.get("failed_items") or []
+            if failed_items:
+                fail_preview = "\n".join(f"- {os.path.basename(p)}: {msg}" for p, msg in failed_items[:10])
+                if len(failed_items) > 10:
+                    fail_preview += f"\n... 외 {len(failed_items) - 10}개"
+                QMessageBox.warning(
+                    self,
+                    "일부 파일 변환 실패",
+                    f"총 {len(out_xlsxs) + len(failed_items)}개 중 {len(out_xlsxs)}개 엑셀 변환 완료, "
+                    f"{len(failed_items)}개 실패했습니다.\n\n[실패 목록]\n{fail_preview}",
+                )
+            else:
+                self.show_toast(f"CSV {len(out_xlsxs)}개 파일 → 엑셀 일괄 변환 완료", 3500)
+        else:
+            self.show_toast("엑셀 그래프 생성 완료", 3000)
 
     def _on_worker_error(self, err_msg: str):
         self.set_busy(False)
@@ -4820,9 +5301,9 @@ class BLFAnalyzerWindow(QMainWindow):
             l2, = ax2.plot(x, summary[disp2].values, color=f"#{color2}", linewidth=1.4, alpha=0.85, label=disp2)
 
             ax1.set_title(f"{disp1} vs {disp2} (2중 축)", fontsize=11, fontweight="bold", color="#0F172A", loc="left", pad=8)
-            ax1.set_xlabel(time_label, fontsize=9)
-            ax1.set_ylabel(disp1, fontsize=9.5, color=f"#{color1}")
-            ax2.set_ylabel(disp2, fontsize=9.5, color=f"#{color2}")
+            ax1.set_xlabel(time_label, fontsize=9.5, fontweight="bold", color="#1F2937")
+            ax1.set_ylabel(disp1, fontsize=9.5, fontweight="bold", color=f"#{color1}")
+            ax2.set_ylabel(disp2, fontsize=9.5, fontweight="bold", color=f"#{color2}")
             ax1.tick_params(axis="y", labelcolor=f"#{color1}")
             ax2.tick_params(axis="y", labelcolor=f"#{color2}")
             ax1.grid(True, linestyle="--", alpha=0.35)

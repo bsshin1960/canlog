@@ -121,7 +121,10 @@ class VehicleProxy(QSortFilterProxyModel):
             return True
         if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
             return lv < rv
-        return cell_text(lv) < cell_text(rv)
+        ls, rs = cell_text(lv), cell_text(rv)
+        if ls.isdigit() and rs.isdigit():
+            return int(ls) < int(rs)
+        return ls < rs
 
     def filterAcceptsRow(self, source_row, source_parent) -> bool:
         m = self.sourceModel()

@@ -27,7 +27,7 @@ def export_excel(path: str, rows: List[dict], issues: List) -> None:
     ws.append(COLUMNS)
     for r in rows:
         ws.append([_cell(r.get(c)) for c in COLUMNS])
-    _style(ws, [8, 12, 12, 18, 14, 12, 8, 42, 42, 70])
+    _style(ws, [8, 12, 12, 18, 14, 16, 12, 18, 46, 46, 70])
     ws2 = wb.create_sheet("점검")
     ws2.append(["수준", "id", "내용", "위치"])
     for i in issues:
@@ -89,9 +89,9 @@ def export_pdf(path: str, rows: List[dict], issues: List, with_graphs: bool = Fa
         canvas.drawCentredString(A4[0] / 2, 10 * mm, str(canvas.getPageNumber()))
 
     story = [Paragraph("차량 데이터베이스 보고서", h1), Paragraph(today_text, body), Spacer(1, 6)]
-    cols = ["id", "차량명", "제조사", "대상", "구분", "평가일", "차수", "폴더명"]
+    cols = ["id", "차량명", "제조사", "대상", "구분", "DBC", "평가일", "차수", "폴더명"]
     data = [cols] + [[str(_cell(r.get(c))) for c in cols] for r in rows]
-    widths = [12 * mm, 18 * mm, 16 * mm, 26 * mm, 20 * mm, 18 * mm, 10 * mm, 60 * mm]
+    widths = [11 * mm, 16 * mm, 14 * mm, 23 * mm, 17 * mm, 17 * mm, 17 * mm, 16 * mm, 49 * mm]
     t = Table([[Paragraph(str(x), body) for x in row] for row in data], colWidths=widths, repeatRows=1)
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8eef7")),

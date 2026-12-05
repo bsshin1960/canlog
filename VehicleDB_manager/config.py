@@ -15,7 +15,7 @@ def _default_root() -> str:
     bases = []
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
-        bases.extend([exe_dir.parent, exe_dir.parent.parent, exe_dir.parent.parent.parent])
+        bases.extend([exe_dir, exe_dir.parent, exe_dir.parent.parent, exe_dir.parent.parent.parent])
     here = Path(__file__).resolve().parent.parent
     bases.extend([here.parent, Path.cwd(), Path.cwd().parent])
     for b in bases:
